@@ -30,7 +30,7 @@ def test_a_failed_ore_run_releases_reader_owners_and_preserves_its_error(monkeyp
         built = original(*args, **kwargs)
         return dataclasses.replace(built, parameters=Parameters(built.parameters))
 
-    def fail(self, required):
+    def fail(self, required_report, log_mask=None):  # PortfolioInputs.run's signature
         # A traceback retains both the owning object and the local reader without cleanup.
         reader = self.parameters.reader
         raise RuntimeError("intentional ORE calibration failure")
