@@ -371,12 +371,15 @@ def failure_class(exc: BaseException) -> str:
     a request that reaches the worker unvalidated is classified the same way."""
     from engine.market_data.day_counts import UnsupportedDayCountError
     from engine.instruments.schedules import MissingFixingError
+    from engine.precision import ImplicitPromotionError
 
     if isinstance(exc, (KeyError, MissingFixingError)):  # a curve, currency or fixing not supplied
         return MISSING_MARKET_DATA
     if isinstance(exc, (NotImplementedError, UnsupportedDayCountError)):
         return UNSUPPORTED_PRODUCT
     if isinstance(exc, ArithmeticError):  # FloatingPointError, OverflowError, ZeroDivisionError
+        return NUMERICAL_FAILURE
+    if isinstance(exc, ImplicitPromotionError):  # a value would leave its stated format (I-130): not the terms
         return NUMERICAL_FAILURE
     if isinstance(exc, (ValueError, TypeError)):  # pydantic's ValidationError is a ValueError
         return BAD_TERMS

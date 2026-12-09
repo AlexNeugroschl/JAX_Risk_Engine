@@ -2,7 +2,8 @@
 # environment (constraints.txt, via requirements.txt) and every test not
 # marked `slow` -- unit, integration and ORE-parity tests. The slow tier
 # (HTTP-job and engine-worker tests, a handful of long runs) is the `full` job,
-# started by hand or weekly. The fast tier uses pytest-xdist; the full job uses
+# started by hand or weekly, with the slow tier under strict dtype promotion beside it
+# (`slow-strict-dtypes`). The fast tier uses pytest-xdist; the full job uses
 # bounded fresh processes so compiled programs do not accumulate across the suite (I-27). See
 # docs/getting-started/user-guide.md.
 name: CI
@@ -74,5 +75,32 @@ jobs:
         with:
           name: full-suite-evidence
           path: output/test_suite/ci/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  # The slow tier again under strict dtype promotion, with the full job (by hand or weekly), as
+  # fast-strict-dtypes does for the fast tier: every run computes under strict promotion anyway
+  # (engine.run.run, I-130); this also covers the tests that call the entry points directly and
+  # the engine workers the slow tests start. Bounded fresh batches, as the full job (I-27).
+  slow-strict-dtypes:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      JAX_NUMPY_DTYPE_PROMOTION: strict
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: constraints.txt
+      - run: python -m pip install -r requirements.txt
+      - run: python -m benchmarks.test_suite --out output/test_suite/ci-strict --batch-size 8 --markers slow
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slow-strict-suite-evidence
+          path: output/test_suite/ci-strict/
           include-hidden-files: true
           if-no-files-found: error

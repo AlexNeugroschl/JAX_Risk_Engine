@@ -46,6 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from engine.instruments.european_swaption import SwaptionConfig
+from engine.market_data.curves import curve_dtype
 from engine.market_data.market import index_name
 from engine.models.hull_white import bond_call, bond_put
 from engine.precision import Arithmetic, add_level
@@ -148,8 +149,10 @@ def jamshidian_value(cfg: SwaptionConfig, context: PricingContext, model: Jamshi
     if not cfg.exercise_date > context.date:
         return jnp.zeros(())
     extra = context.fixings.get(index_name(cfg.currency, cfg.index_tenor_months), {})
-    terms = european_terms(cfg, context.date, extra)
-    return jamshidian_npv(terms, model, context.discount[cfg.currency], 0.0)
+    disc = context.discount[cfg.currency]
+    # The terms in the curve's type, as the Bachelier engine's today value (a no-op at float64).
+    terms = european_terms(cfg, context.date, extra).astype(curve_dtype(disc))
+    return jamshidian_npv(terms, model, disc, 0.0)
 
 
 def jamshidian_cube(terms: EuropeanTerms, model: JamshidianEngineConfig, schedule: PathSchedule, times: np.ndarray,

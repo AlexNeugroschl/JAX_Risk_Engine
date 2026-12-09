@@ -24,6 +24,8 @@
                  default; product_execution, native or emulated on a device
     grid.py      exact rounding onto a format's grid and power-of-two scales (storage and
                  products)
+    enforcement.py  strict_promotion, the context every run computes in (I-130): an implicit
+                 promotion is refused as ImplicitPromotionError, naming the operation and line
     evidence.py  the evidence table at run time (I-55): which combinations passed the
                  acceptance standard (A-11) for which figure, up to how many paths, and the
                  warnings of a result whose figures have no passing row (evidence.json, generated
@@ -32,6 +34,7 @@
 Depends on JAX and NumPy only: the pipeline imports it, it imports nothing from the pipeline.
 """
 from engine.precision.arithmetic import FLOAT64, Arithmetic, add_level, deviation_from, level_terms
+from engine.precision.enforcement import ImplicitPromotionError, strict_promotion
 from engine.precision.execution import ExecutionPolicy, InternalPrecision
 from engine.precision.options import ProductOptions
 from engine.precision.estimate import MeanEstimate, QuantileEstimate, paired_paths, paired_quantile, two_level_mean
@@ -54,6 +57,7 @@ __all__ = [
     "FORMATS",
     "FORMAT_NAMES",
     "Format",
+    "ImplicitPromotionError",
     "IntervalAvailability",
     "MeanEstimate",
     "OFFSETS",
@@ -90,5 +94,6 @@ __all__ = [
     "require_precision",
     "rounding_key",
     "store",
+    "strict_promotion",
     "two_level_mean",
 ]

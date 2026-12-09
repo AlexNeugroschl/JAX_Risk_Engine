@@ -546,8 +546,13 @@ memory plus an eighth for the scales and, with offsets, another for the offsets.
 float32 or float64: `load` reads the stored values back at the next stage's compute dtype.
 What each format costs in accuracy is measured by the storage harness
 (`tests/support/precision_harness.py`).
-Continuous integration runs the fast tier with JAX's strict dtype promotion, under
-which any accidental float32/float64 mix is an error.
+Every run computes under JAX's strict dtype promotion (`engine.run.run`,
+`engine.precision.enforcement`), under which any accidental float32/float64 mix is an error:
+the run refuses it with `ImplicitPromotionError`, naming the operation and its source line,
+rather than compute a value in a format its settings do not name. The mode is a per-job,
+per-thread context, so a library user's own JAX code in the same process keeps its own mode.
+Continuous integration also runs the fast tier, and weekly the slow tier, with strict
+promotion for the whole process, which covers the entry points called directly.
 
 **The paired sample and the report** (decision A-13). With `paired_fraction > 0`
 the first paths (whole blocks of 32) are simulated and priced again at float64 throughout,

@@ -59,7 +59,7 @@ from engine.market_simulation.config import (
     DEFAULT_CURVE_TENORS, CamConfig, IrModelConfig, LgmConfig, Volatility,
 )
 from engine.market_simulation.sharding import whole_on_every_host
-from engine.precision import ExecutionPolicy, Precision, StagePrecision, require_precision
+from engine.precision import ExecutionPolicy, Precision, StagePrecision, require_precision, strict_promotion
 from engine.pricing.config import PricingConfig
 from engine.pricing.cube import DEFAULT_REPORTING_CURRENCY, require_unique_ids
 from engine.risk.market import MarketRiskRequest, MarketRiskResult
@@ -265,7 +265,17 @@ def run(request: RunRequest) -> RunResult:
     point, after `validate_run`; on several hosts (a pod slice) every array of the result whole on
     each (`engine.market_simulation.sharding.whole_on_every_host`). The results are then checked
     for NaN and infinite values (`config.checks`, `engine.run.checks`): by default a run with any
-    raises `NonFiniteResultError`."""
+    raises `NonFiniteResultError`.
+
+    The whole job runs under JAX's strict promotion, in this thread only
+    (`engine.precision.enforcement`, I-130): an operation that would change a value's format by
+    implicit promotion raises `ImplicitPromotionError`, naming it and its source line, instead of
+    computing outside the formats `config.precision` names. The caller's own mode is unchanged."""
+    with strict_promotion():
+        return _run(request)
+
+
+def _run(request: RunRequest) -> RunResult:
     execution = validate_run(request, execution=True)
     result = RunResult(request=request, engine=engine_identity(), numerics=execution.report_policy())
     if request.wants(*PORTFOLIO_ANALYTICS):

@@ -204,7 +204,8 @@ have passed, so a client long-polls instead of sleeping.
 `missing-market-data` (a curve, currency or fixing not supplied: `KeyError`,
 `MissingFixingError`), `unsupported-product` (`NotImplementedError`, an unsupported day
 count), `numerical-failure` (`ArithmeticError`: overflow, division by zero, floating-point
-error), `bad-terms` (any other `ValueError` or `TypeError`), `infrastructure` (anything else:
+error; and `ImplicitPromotionError`, an operation that would have changed a value's format
+outside the run's precision settings, named with its source line), `bad-terms` (any other `ValueError` or `TypeError`), `infrastructure` (anything else:
 memory, XLA runtime, a result too large to store). The route validates before queueing, so
 terms the engine refuses are normally a `400`, not a failed run.
 

@@ -515,12 +515,13 @@ class TestWorkerLoop:
          jq.UNSUPPORTED_PRODUCT),
         (lambda: FloatingPointError("overflow"), jq.NUMERICAL_FAILURE),
         (lambda: ZeroDivisionError("x"), jq.NUMERICAL_FAILURE),
+        (lambda: __import__("engine.precision", fromlist=["x"]).ImplicitPromotionError("mix"), jq.NUMERICAL_FAILURE),
         (lambda: ValueError("terms"), jq.BAD_TERMS),
         (lambda: TypeError("terms"), jq.BAD_TERMS),
         (lambda: MemoryError(), jq.INFRASTRUCTURE),
         (lambda: RuntimeError("XLA"), jq.INFRASTRUCTURE),
     ], ids=["KeyError", "MissingFixing", "NotImplemented", "UnsupportedDayCount", "FloatingPoint",
-            "ZeroDivision", "ValueError", "TypeError", "MemoryError", "RuntimeError"])
+            "ZeroDivision", "ImplicitPromotion", "ValueError", "TypeError", "MemoryError", "RuntimeError"])
     def test_the_failure_class_follows_the_exception(self, make, expected):
         assert worker.failure_class(make()) == expected
 
