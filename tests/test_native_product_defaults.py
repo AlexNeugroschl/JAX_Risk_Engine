@@ -96,6 +96,8 @@ def test_comparison_auto_keeps_the_same_inherited_emitter_for_all_formats(tmp_pa
     from benchmarks.comparison import worker
 
     monkeypatch.setenv("XLA_FLAGS", inherited)
+    # The real worker is a fresh process: its settings (`JAX_PLATFORMS`, ...) go to a copy here.
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     monkeypatch.setattr(jax, "devices", lambda *args: [H100])
     monkeypatch.setattr(jax, "default_device", lambda device: contextlib.nullcontext())
 

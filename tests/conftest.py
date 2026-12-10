@@ -100,6 +100,32 @@ def _clear_jax_caches_after_each_module():
     drop_compiled_programs()
 
 
+def _process_settings():
+    """This process's JAX and XLA settings in its environment."""
+    return {name: value for name, value in os.environ.items() if name.startswith(("JAX_", "XLA_"))}
+
+
+@pytest.fixture(autouse=True)
+def _process_settings_unchanged_by_each_test():
+    """Fail a test that changes a `JAX_*` or `XLA_*` environment variable and leaves it changed,
+    and put the variables back. A test process runs many tests, and the engine workers and
+    benchmark processes later tests start inherit its environment: a benchmark worker called
+    in-process (`benchmarks.comparison.worker`) left `JAX_PLATFORMS=cuda,cpu` and the compilation
+    cache off behind it, and on Linux four ORE parity tests that `-n 4` happened to place after it
+    in the same process errored. Change them with `monkeypatch`, which undoes them before this
+    check."""
+    before = _process_settings()
+    yield
+    after = _process_settings()
+    if after != before:
+        changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+        for name in after.keys() - before.keys():
+            del os.environ[name]
+        os.environ.update(before)
+        pytest.fail(f"the test left {', '.join(changed)} changed in this process's environment "
+                    "(change them with monkeypatch, which undoes them)", pytrace=False)
+
+
 @pytest.hookimpl(wrapper=True, optionalhook=True)
 def pytest_xdist_auto_num_workers(config):
     """`-n auto` on Windows: no more test processes than the free commit charge holds, at

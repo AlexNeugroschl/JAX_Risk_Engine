@@ -91,14 +91,12 @@ def _option_trades(pricing):
     return tuple(options)
 
 
-#: The engine matrix's fast cases: today's values on every engine, and the bump Greeks on every
-#: engine but two choices of the calibrated LGM's (measured 2026-12-09: ~32 s together, warm).
-#: Those two (the ATM basket and the Bisection solver, ~22 s) change only its calibration, which
-#: their today's values run under the same profile, and the bump Greeks of the defaults recalibrate
-#: under every shift the same way. Market risk (calibrated options recalibrated in every scenario),
-#: the exposure cube and the AD Greeks of the Bermudans and Americans are slow.
-FAST_ANALYTICS = ("npv", "sensitivities")
-SLOW_BUMP_CASES = ("lgm-strategy-CoterminalATM", "lgm-solver-Bisection")
+#: The engine matrix's fast cases: today's values, on every engine. They run each engine's pricing
+#: code, calibration included, under the profile; the bump Greeks run the same code again on
+#: shifted markets, and with the exposure cube, market risk and the AD Greeks they are slow.
+#: Measured 2026-12-09: the fast cases take ~9 s warm and ~25 s on an empty compilation cache
+#: (CI's); with the bump Greeks they took ~32 s and ~70 s.
+FAST_ANALYTICS = ("npv",)
 ANALYTICS = ("npv", "exposure", "market_risk", "calibration", "sensitivities")
 
 
@@ -110,8 +108,7 @@ def _params():
     for case, pricing in ENGINES.items():
         for analytic, method in (("npv", "Bump"), ("exposure", "Bump"), ("market_risk", "Bump"),
                                  ("sensitivities", "Bump"), ("sensitivities", "AD")):
-            fast = (analytic in FAST_ANALYTICS and method == "Bump"
-                    and not (analytic == "sensitivities" and case in SLOW_BUMP_CASES))
+            fast = analytic in FAST_ANALYTICS
             label = analytic if analytic != "sensitivities" else f"{analytic}-{method}"
             params.append(pytest.param(analytic, method, pricing, id=f"{label}-{case}",
                                        marks=[] if fast else [pytest.mark.slow]))
@@ -126,7 +123,6 @@ def test_the_engine_matrix_covers_every_engine_choice():
     assert choice_fields(LgmSwaptionEngineConfig) - {"reference_calibration_grid"} == set(LGM_CHOICES)
     assert choice_fields(JamshidianEngineConfig) == {"solver"}
     configs = list(ENGINES.values())
-    assert set(SLOW_BUMP_CASES) <= set(ENGINES)
     assert {c.european for c in configs} == set(EUROPEAN_ENGINES)
     assert {c.jamshidian.solver for c in configs if c.jamshidian} == set(SOLVERS)
     for name, choices in LGM_CHOICES.items():
