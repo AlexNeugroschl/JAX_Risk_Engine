@@ -9,7 +9,13 @@ import pytest
 
 from engine.api.requests import PrecisionSchema, RunRequestSchema
 from engine.precision import ExecutionPolicy, Precision, StagePrecision
-from engine.run import run
+from engine.pricing.config import (
+    CALIBRATION_METHODS, CALIBRATION_STRATEGIES, EUROPEAN_ENGINES, JamshidianEngineConfig, LgmSwaptionEngineConfig,
+    PricingConfig,
+)
+from engine.run import GreeksConfig, run
+from engine.solvers.roots import SOLVERS
+from tests.support import portfolio as shared
 from tests.test_run_request import _request
 
 
@@ -35,10 +41,113 @@ def test_profile_overrides_are_explicit_and_do_not_change_placement():
     assert override == StagePrecision("float32", "bfloat16", "float32")
 
 
-@pytest.mark.parametrize("analytic", ["npv", "exposure", "market_risk", "calibration", "sensitivities"])
-def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic):
+#: The choice fields of the pricing configuration, each with the source of its choices. A new field
+#: fails `test_the_engine_matrix_covers_every_engine_choice` until it is added here.
+_LGM = LgmSwaptionEngineConfig(n_per_std=12, std_devs=4.0)  # the tests' small grid: the same code
+LGM_CHOICES = {"calibration": CALIBRATION_METHODS, "strategy": CALIBRATION_STRATEGIES, "solver": SOLVERS}
+JAMSHIDIAN = JamshidianEngineConfig(0.03, 0.01)
+
+
+def _engine_matrix():
+    """`{case id: PricingConfig}`: every European engine (Jamshidian under each solver), and every
+    choice of the Bermudan and American LGM engine, each set on both and the rest at their defaults;
+    a configuration that repeats another is not run twice."""
+    default = PricingConfig(bermudan=_LGM, american=_LGM)
+    configs = {"defaults": default}
+    for european in EUROPEAN_ENGINES:
+        if european == "Jamshidian":
+            configs.update({f"Jamshidian-{s}": dataclasses.replace(
+                default, european=european, jamshidian=dataclasses.replace(JAMSHIDIAN, solver=s)) for s in SOLVERS})
+        else:
+            configs[european] = dataclasses.replace(default, european=european)
+    for name, choices in LGM_CHOICES.items():
+        for choice in choices:
+            engine = dataclasses.replace(_LGM, **{name: choice})
+            configs[f"lgm-{name}-{choice}"] = dataclasses.replace(default, bermudan=engine, american=engine)
+    unique = {}
+    for case, config in configs.items():
+        unique.setdefault(config, case)  # the first name of a configuration: "defaults" for the defaults
+    return {case: config for config, case in unique.items()}
+
+
+ENGINES = _engine_matrix()
+
+
+#: One of each option kind of the shared portfolio, and short ones (I-101) as the same trades' short
+#: positions: a European's and an American's (the Bermudan's and American's grid engine is one).
+OPTIONS = ("european-payer", "european-receiver-otm-cash", "bermudan-payer-physical", "american-payer")
+SHORT = ("european-payer", "american-payer")
+
+
+def _option_trades(pricing):
+    """Each option kind the engine reaches: European physical and cash settled, Bermudan, American,
+    long and short. The Jamshidian European refuses a floating spread and cash settlement."""
+    trades = shared.trades()
+    options = [trades[n] for n in OPTIONS]
+    options += [dataclasses.replace(trades[n], trade_id=f"{n}-short", long_short="Short") for n in SHORT]
+    if pricing.european == "Jamshidian":
+        options = [t for t in options if t.product != "european_swaption"
+                   or (t.settlement == "Physical" and not t.floating_spread)]
+    return tuple(options)
+
+
+#: The engine matrix's fast cases: today's values on every engine, and the bump Greeks on every
+#: engine but two choices of the calibrated LGM's (measured 2026-12-09: ~32 s together, warm).
+#: Those two (the ATM basket and the Bisection solver, ~22 s) change only its calibration, which
+#: their today's values run under the same profile, and the bump Greeks of the defaults recalibrate
+#: under every shift the same way. Market risk (calibrated options recalibrated in every scenario),
+#: the exposure cube and the AD Greeks of the Bermudans and Americans are slow.
+FAST_ANALYTICS = ("npv", "sensitivities")
+SLOW_BUMP_CASES = ("lgm-strategy-CoterminalATM", "lgm-solver-Bisection")
+ANALYTICS = ("npv", "exposure", "market_risk", "calibration", "sensitivities")
+
+
+def _params():
+    """Each analytic on the default engines and `_request`'s trades (the calibration alone reads no
+    pricing engine), then each but the calibration on every engine of the matrix with its options,
+    the Greeks by both methods."""
+    params = [pytest.param(analytic, "Bump", None, id=analytic) for analytic in ANALYTICS]
+    for case, pricing in ENGINES.items():
+        for analytic, method in (("npv", "Bump"), ("exposure", "Bump"), ("market_risk", "Bump"),
+                                 ("sensitivities", "Bump"), ("sensitivities", "AD")):
+            fast = (analytic in FAST_ANALYTICS and method == "Bump"
+                    and not (analytic == "sensitivities" and case in SLOW_BUMP_CASES))
+            label = analytic if analytic != "sensitivities" else f"{analytic}-{method}"
+            params.append(pytest.param(analytic, method, pricing, id=f"{label}-{case}",
+                                       marks=[] if fast else [pytest.mark.slow]))
+    return params
+
+
+def test_the_engine_matrix_covers_every_engine_choice():
+    """A new engine, or a new choice of one, is in the matrix; a new choice field fails here
+    until the matrix covers it."""
+    choice_fields = lambda cls: {f.name for f in dataclasses.fields(cls) if f.type in (str, "str")}  # noqa: E731
+    assert choice_fields(PricingConfig) == {"european"}
+    assert choice_fields(LgmSwaptionEngineConfig) - {"reference_calibration_grid"} == set(LGM_CHOICES)
+    assert choice_fields(JamshidianEngineConfig) == {"solver"}
+    configs = list(ENGINES.values())
+    assert set(SLOW_BUMP_CASES) <= set(ENGINES)
+    assert {c.european for c in configs} == set(EUROPEAN_ENGINES)
+    assert {c.jamshidian.solver for c in configs if c.jamshidian} == set(SOLVERS)
+    for name, choices in LGM_CHOICES.items():
+        for engine in ("bermudan", "american"):
+            assert {getattr(getattr(c, engine), name) for c in configs} == set(choices), (engine, name)
+
+
+@pytest.mark.parametrize("analytic, method, pricing", _params())
+def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic, method, pricing):
+    """Every analytic under the float32 profile, with 64-bit mode off; and on every pricing engine,
+    with each option kind it reaches (`_params`)."""
     request = _request((analytic,))
-    request = dataclasses.replace(request, config=dataclasses.replace(request.config, precision=Precision(profile="float32")))
+    config = dataclasses.replace(request.config, precision=Precision(profile="float32"))
+    if pricing is not None:
+        config = dataclasses.replace(config, pricing=pricing)
+        held = {t.trade_id for t in request.portfolio}
+        request = dataclasses.replace(request, portfolio=request.portfolio + tuple(
+            t for t in _option_trades(pricing) if t.trade_id not in held))
+    if method != "Bump":
+        config = dataclasses.replace(config, sensitivity=GreeksConfig(method=method))
+    request = dataclasses.replace(request, config=config)
     # Disabling x64 is a test instrument only. Production never toggles it per job.
     with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(False), warnings.catch_warnings():
         warnings.filterwarnings("error", message="Explicitly requested dtype.*")

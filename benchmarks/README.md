@@ -161,6 +161,91 @@ per-batch logs/JUnit and `suite.json` survive a failed or interrupted run. Only
 the whole suite's compiled state in long-lived workers (I-27). CI's full job uses it
 weekly and on manual dispatch, retaining the artifacts.
 
+Each batch's row in `suite.json` also records `wall_seconds` and the peak memory of its
+processes, `peak_memory_bytes`: on Linux and macOS the batch process's maximum resident set
+(`peak_memory_measure: "max_rss"`, from `wait4`, covering the descendants it waited for), on
+Windows the largest peak working set among the processes of the batch's job object
+(`"peak_working_set"`). On Linux a process never returns memory glibc has freed to it without
+`malloc_trim`, so its maximum resident set is its high-water mark, not what it held at the end.
+
+Options, all off by default; without them the runner batches and writes as before:
+
+- `--isolate PATTERN` (repeatable) runs every test function matching PATTERN in a batch of its
+  own: all of its parametrized cases in one fresh process, whatever `--batch-size`, after the
+  other batches. A pattern is a glob over node IDs (`'*::test_the_greeks_are_ores*'`) or a test
+  file (`tests/test_ore_parity_sweep.py`, every function in it). The manifest records the patterns.
+- `--jobs N` runs N batches at once, each still its own fresh process; on Windows no more than
+  the free commit charge holds at 4 GiB a process, as `pytest -n auto` there. Rows are written in
+  batch order; each worker's output goes to its `worker.log` only. Measured on 2026-12-09
+  (Windows, 24 cores, warm cache, the fast tier's 3,324 tests in batches of eight, interleaved):
+  `--jobs 24`, capped to 9 by the commit charge, 410 and 403 s; `pytest -n auto` 268 and 256 s,
+  1.55 times faster; one batch at a time, the batches' own times add up to about 3,050 s.
+
+The environment reaches every batch unchanged: `JAX_NUMPY_DTYPE_PROMOTION=strict` (CI's
+`slow-strict-dtypes` job) or `JAX_COMPILATION_CACHE_DIR` apply in each batch process.
+
+**The ORE parity sweep's memory.** `tests/test_ore_parity_sweep.py` drops each case's compiled
+programs after the case (I-27). Before that, one test function's 34 slow seeds grew in one
+process, seed after seed, to 20.6 GB (the Greeks) and 20.0 GB (market risk) on Linux; with it the
+Greeks' process peaks at 3.2 GB, at its largest seed, in the same wall time (2026-12-09). The
+sweep needs no `--isolate`: batches of eight, or the whole file in one process, fit a 16 GB runner.
+
+### On Linux, from a Windows checkout
+
+CI and the cloud targets are Linux, and memory behaves differently there: check a change to
+processes, memory or paths on Linux too. Under WSL2, keep the tree and the virtual environment on
+the Linux file system (the home directory), not under `/mnt/c`, and build the environment from
+`requirements.txt` with Python 3.11, as CI does.
+
+```bash
+# In Git Bash, at the checkout: the tree as it stands, tracked and untracked files, not ignored ones.
+git ls-files -co --exclude-standard | grep -v '^reference/' \
+  | while read f; do [ -f "$f" ] && echo "$f"; done > tree-files.txt
+tar --force-local -cf tree.tar -T tree-files.txt
+```
+
+```bash
+# In WSL: a fresh copy, then the runner on four CPUs, as CI's 4-vCPU runner.
+rm -rf ~/tree && mkdir ~/tree && tar -xf <path of tree.tar under /mnt/c> -C ~/tree && cd ~/tree
+taskset -c 0-3 <venv>/bin/python -u -m benchmarks.test_suite --out output/test_suite/linux \
+  --batch-size 8 --markers slow --isolate tests/test_ore_parity_sweep.py
+```
+
+A run longer than a few minutes outlives a terminal: start the script detached from Windows
+(`Start-Process wsl.exe -WindowStyle Hidden -ArgumentList "-e","bash","<script under /mnt/c>"`;
+a `nohup` inside `wsl.exe -e` dies when `wsl.exe` exits), and watch `free -m` beside it, not only
+the log. Two full suites at once, one on each side, have taken down both.
+
+## The golden snapshot
+
+```bash
+python -m benchmarks.snapshot take --out output/snapshot/before            # this checkout
+python -m benchmarks.snapshot take --tree <worktree of HEAD> --out output/snapshot/head
+python -m benchmarks.snapshot compare output/snapshot/head output/snapshot/before
+python -m benchmarks.snapshot list --greeks                                # the jobs
+```
+
+`take` runs a fixed list of jobs through the run API (`engine.run.run`) on the shared portfolio
+and market (today's values, the float64, float32 and bfloat16 exposure cubes, Hull-White, the
+Jamshidian European, market risk with options recalibrated and fixed, the calibration; with
+`--greeks`, bump and AD Greeks on ORE's engines, the tests' small grid and the Jamshidian
+European) and saves every output array, with a manifest naming the commit, whether the tree was
+dirty, the `engine` package imported and each job's time. `compare` judges each array within a
+margin: float64 1e-10 and float32 1e-4 of the array's scale, a Greek of its trade's value. It
+exits 0 when every array is within the margin, 1 when any is outside, 2 when the key sets
+differ. `--tree PATH` snapshots another checkout (a `git worktree add --detach` of HEAD, say)
+with this tool's job list in a fresh process, and refuses if `engine` does not come from PATH.
+The module docstring has the details, the Windows worktree commands included.
+
+Timings (Windows, 24-core desktop, CPU, 2026-12-09): without `--greeks`, 599 arrays of 13 jobs
+in 190 s from an empty persistent cache and 178 s warm; with `--greeks`, 953 arrays of 21 jobs
+in 376 s cold and 301 s warm, at a ~9.8 GB working set. Two snapshots of one tree on one machine
+are identical array for array (checked the same day, both ways); a float64 array can differ by
+an ulp between machines or batch shapes, which the margin allows.
+
+`tests/test_snapshot_tool.py` runs one job and the comparison in the fast tier, so a change to
+the run API breaks the tool's test rather than the next verification.
+
 ## Original bounded comparison and output contract
 
 Run from the checkout with the pinned environment in `constraints.txt`:

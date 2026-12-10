@@ -87,6 +87,7 @@ from tests.support.ore_npv_oracle import ore_npv_run
 from tests.support.ore_parity_matrix import cells
 from tests.support.ore_sensitivity_oracle import ore_sensitivity_run
 from tests.support.parity_sweep import fixed_sample, full_sweep
+from tests.support.process_memory import drop_compiled_programs
 
 #: Of the trade's notional (see the module docstring).
 TODAY = {"option": 2e-11, "linear": 1e-12}
@@ -96,6 +97,17 @@ PNL = 1e-11
 AD_RTOL, AD_ATOL = 1e-5, 1e-10
 SMOOTH = ("swap", "european_swaption", "bond")
 CASES = [(case, False) for case in fixed_sample()] + [(case, True) for case in full_sweep()]
+
+
+@pytest.fixture(autouse=True)
+def _drop_compiled_programs_after_each_case():
+    """Each case compiles programs of its own (its trades, grids and tenors), and a process kept
+    them all: one test function's 34 slow seeds in one process grew without falling back, to
+    20.6 GB (the Greeks) and 20.0 GB (market risk) on Linux, more than CI's 16 GB runner and,
+    run one after the other, more than a 23 GB WSL VM (I-27). Dropped after every case, as
+    tests/conftest.py drops them after every module."""
+    yield
+    drop_compiled_programs()
 
 
 def _params(declare, tolerance: str):

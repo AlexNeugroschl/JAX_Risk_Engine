@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -77,8 +78,57 @@ def _stop_worker(process, job):
     process.wait()
 
 
-def launch_worker(command, destination, timeout):
-    """Stream the child's messages to both the terminal and a persistent log."""
+def _wait(process, job, timeout):
+    """`process.wait(timeout)` that also reads the worker's peak memory: `(exit code, peak bytes)`.
+
+    POSIX reaps the worker itself with `wait4`, polling, so `Popen` never races it for the exit
+    status: the worker's `ru_maxrss`, which covers the descendants it waited for. Windows waits in
+    short steps, opening each process of the job meanwhile (`WindowsJob.track`), and reads the
+    largest peak working set among them."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if job is not None:
+            job.track()
+            try:
+                code = process.wait(timeout=max(0.0, min(0.25, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            return code, job.peak_working_set()
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            return process.returncode, _max_rss_bytes(usage)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(0.05)
+
+
+def _max_rss_bytes(usage):
+    return usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)  # kilobytes, except on macOS
+
+
+def _peak_after_timeout(process, job):
+    """The peak memory of a worker that timed out, read before `_stop_worker` releases it: on
+    POSIX its process group is killed and the worker reaped here."""
+    if job is not None:
+        return job.peak_working_set()
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    _, status, usage = os.wait4(process.pid, 0)
+    process.returncode = os.waitstatus_to_exitcode(status)
+    return _max_rss_bytes(usage)
+
+
+def launch_worker(command, destination, timeout, usage=None, echo=True):
+    """Stream the child's messages to both the terminal (unless `echo` is false) and a persistent log.
+
+    `usage`, a dict if given, receives the worker's peak memory (`_wait`): `peak_memory_bytes`,
+    None where unavailable, and `peak_memory_measure`, `"max_rss"` on POSIX or
+    `"peak_working_set"` on Windows."""
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / "worker.log").open("w", encoding="utf-8") as log:
         if __package__:
@@ -111,13 +161,15 @@ def launch_worker(command, destination, timeout):
             for line in process.stdout:
                 log.write(line)
                 log.flush()
-                _terminal(line)
+                if echo:
+                    _terminal(line)
 
         thread = threading.Thread(target=copy_output, daemon=True)
         thread.start()
         try:
-            code = process.wait(timeout=timeout)
+            code, peak = _wait(process, job, timeout)
         except subprocess.TimeoutExpired:
+            peak = _peak_after_timeout(process, job)
             _stop_worker(process, job)
             code = 124
             _terminal(f"Worker timed out after {timeout}s; partial results are retained.\n")
@@ -129,6 +181,8 @@ def launch_worker(command, destination, timeout):
             _stop_worker(process, job)
             thread.join()
             process.stdout.close()
+    if usage is not None:
+        usage.update(peak_memory_bytes=peak, peak_memory_measure="peak_working_set" if os.name == "nt" else "max_rss")
     return code
 
 

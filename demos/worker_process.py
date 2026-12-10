@@ -6,7 +6,8 @@ class WindowsJob:
 
     Nested jobs include descendants even when they create process groups of their own:
     https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
-    No process is opened or terminated by a caller-supplied PID.
+    No process is opened or terminated by a caller-supplied PID; `track` opens only the job's own
+    processes, to read their memory.
     """
     def __init__(self):
         import ctypes as c
@@ -85,7 +86,54 @@ class WindowsJob:
         finally:
             self.api.CloseHandle(snapshot)
 
+    def track(self):
+        """Open every process now in the job, keeping each handle until `close`, so that
+        `peak_working_set` can read a process's peak after it has exited. A process that starts
+        and exits between two calls is not seen."""
+        import ctypes as c
+        from ctypes import wintypes as w
+        if not hasattr(self, "_tracked"):
+            self._tracked = {}
+            self.api.QueryInformationJobObject.argtypes = (w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPVOID)
+            self.api.QueryInformationJobObject.restype = w.BOOL
+            self.api.OpenProcess.argtypes, self.api.OpenProcess.restype = (w.DWORD, w.BOOL, w.DWORD), w.HANDLE
+        capacity = 256
+
+        class ProcessIds(c.Structure):
+            _fields_ = [("assigned", w.DWORD), ("listed", w.DWORD), ("ids", c.c_size_t * capacity)]
+        ids = ProcessIds()
+        # JobObjectBasicProcessIdList; a list longer than `capacity` fails, and is not tracked.
+        if not self.handle or not self.api.QueryInformationJobObject(self.handle, 3, c.byref(ids), c.sizeof(ids), None):
+            return
+        for pid in ids.ids[:ids.listed]:
+            if pid not in self._tracked:
+                process = self.api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if process:
+                    self._tracked[pid] = process
+
+    def peak_working_set(self):
+        """The largest peak working set, in bytes, of the processes `track` has seen; None if none."""
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        class Counters(c.Structure):
+            _fields_ = [("cb", w.DWORD), ("faults", w.DWORD), ("peak_working_set", c.c_size_t)] + [
+                (name, c.c_size_t) for name in ("working_set", "peak_paged", "paged", "peak_nonpaged", "nonpaged",
+                                                "pagefile", "peak_pagefile")]
+        psapi = c.WinDLL("psapi")
+        psapi.GetProcessMemoryInfo.argtypes = (w.HANDLE, c.POINTER(Counters), w.DWORD)
+        psapi.GetProcessMemoryInfo.restype = w.BOOL
+        peaks = []
+        for process in getattr(self, "_tracked", {}).values():
+            counters = Counters(cb=c.sizeof(Counters))
+            if psapi.GetProcessMemoryInfo(process, c.byref(counters), counters.cb):
+                peaks.append(counters.peak_working_set)
+        return max(peaks) if peaks else None
+
     def close(self):
         if self.handle:
             handle, self.handle = self.handle, None
             self.api.CloseHandle(handle)
+        for process in getattr(self, "_tracked", {}).values():
+            self.api.CloseHandle(process)
+        self._tracked = {}
