@@ -28,6 +28,10 @@ __pycache__/
 # JAX's persistent XLA compilation cache (tests/conftest.py).
 .jax_cache/
 
+# Datasets (dataset/): downloads, cleaned tables and built run requests. Never committed: the
+# sources' terms of use are their owners', and every file can be rebuilt with `python -m dataset`.
+/dataset/data/
+
 # Default destination of every demo trace and benchmark run (output/profiles/, output/<tool>/).
 # Generated, never source; safe to delete whole.
 /output/

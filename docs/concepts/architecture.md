@@ -566,10 +566,12 @@ ES) are measured on the pair, not corrected. Every result carries a `PrecisionRe
 array and the devices, read from the arrays in the process that ran the job, and each
 figure's estimate.
 
-**The x64 flag.** JAX can create 64-bit arrays only while one process-global setting,
-`jax_enable_x64`, is on; it cannot be scoped per thread or per call. `engine` turns it on once,
-when imported, and nothing turns it off: a float32 computation is float32 because its arrays
-are float32, not because the flag is off.
+**The x64 flag.** JAX can create 64-bit arrays only while `jax_enable_x64` is on. The setting is
+the process's default; JAX's `jax.enable_x64(...)` context changes it for the calling thread only,
+until the block ends (jax 0.10.2). `engine` turns the default on once, when imported, and no run
+changes it: a float32 computation is float32 because its arrays are float32, not because the flag
+is off. The tests turn it off in their own thread, to check that a float32 job needs no float64
+(`tests/test_engine_precision_profile.py`).
 
 **Matrix products** (decision A-22). A product's precision is part of its compute
 format. Left unstated, XLA picks the device's: TensorFloat-32 for a float32 product on an

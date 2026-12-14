@@ -16,6 +16,7 @@ from engine.pricing.config import (
 from engine.run import GreeksConfig, run
 from engine.solvers.roots import SOLVERS
 from tests.support import portfolio as shared
+from tests.support.process_memory import drop_compiled_programs
 from tests.test_run_request import _request
 
 
@@ -94,21 +95,24 @@ def _option_trades(pricing):
 #: The engine matrix's fast cases: today's values, on every engine. They run each engine's pricing
 #: code, calibration included, under the profile; the bump Greeks run the same code again on
 #: shifted markets, and with the exposure cube, market risk and the AD Greeks they are slow.
-#: Measured 2026-12-09: the fast cases take ~9 s warm and ~25 s on an empty compilation cache
-#: (CI's); with the bump Greeks they took ~32 s and ~70 s.
+#: With 64-bit mode on, the calibrated LGM's basket and solver choices are slow as well: the
+#: defaults' case runs its calibration, and its fast cases with 64-bit mode off run the choices.
+#: Measured 2026-12-09, both tests' fast cases: these ten ~16–19 s warm and ~42 s on an empty
+#: compilation cache (CI's); all twelve ~22 s and ~58 s; with the bump Greeks too, 64-bit mode
+#: off alone took ~32 s and ~70 s.
 FAST_ANALYTICS = ("npv",)
+SLOW_WITH_X64 = ("lgm-strategy-CoterminalATM", "lgm-solver-Bisection")
 ANALYTICS = ("npv", "exposure", "market_risk", "calibration", "sensitivities")
 
 
-def _params():
-    """Each analytic on the default engines and `_request`'s trades (the calibration alone reads no
-    pricing engine), then each but the calibration on every engine of the matrix with its options,
-    the Greeks by both methods."""
-    params = [pytest.param(analytic, "Bump", None, id=analytic) for analytic in ANALYTICS]
+def _matrix_params(slow_cases=()):
+    """Each analytic but the calibration (which reads no pricing engine) on every engine of the
+    matrix with its options, the Greeks by both methods; `slow_cases`' today's values slow too."""
+    params = []
     for case, pricing in ENGINES.items():
         for analytic, method in (("npv", "Bump"), ("exposure", "Bump"), ("market_risk", "Bump"),
                                  ("sensitivities", "Bump"), ("sensitivities", "AD")):
-            fast = analytic in FAST_ANALYTICS
+            fast = analytic in FAST_ANALYTICS and case not in slow_cases
             label = analytic if analytic != "sensitivities" else f"{analytic}-{method}"
             params.append(pytest.param(analytic, method, pricing, id=f"{label}-{case}",
                                        marks=[] if fast else [pytest.mark.slow]))
@@ -123,6 +127,7 @@ def test_the_engine_matrix_covers_every_engine_choice():
     assert choice_fields(LgmSwaptionEngineConfig) - {"reference_calibration_grid"} == set(LGM_CHOICES)
     assert choice_fields(JamshidianEngineConfig) == {"solver"}
     configs = list(ENGINES.values())
+    assert set(SLOW_WITH_X64) <= set(ENGINES)
     assert {c.european for c in configs} == set(EUROPEAN_ENGINES)
     assert {c.jamshidian.solver for c in configs if c.jamshidian} == set(SOLVERS)
     for name, choices in LGM_CHOICES.items():
@@ -130,10 +135,21 @@ def test_the_engine_matrix_covers_every_engine_choice():
             assert {getattr(getattr(c, engine), name) for c in configs} == set(choices), (engine, name)
 
 
-@pytest.mark.parametrize("analytic, method, pricing", _params())
-def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic, method, pricing):
-    """Every analytic under the float32 profile, with 64-bit mode off; and on every pricing engine,
-    with each option kind it reaches (`_params`)."""
+@pytest.fixture
+def _drop_compiled_programs_after_each_case(request):
+    """Each slow engine case compiles programs of its own (its engine, options, analytic and
+    64-bit mode), and a process kept them all: the file at `-n 4` on Linux grew four processes to
+    the 23 GB WSL VM's limit, one killed at 6.9 GB (2026-12-09, I-27). Dropped after every slow
+    case, as tests/conftest.py drops them after every module; not after the fast ones, which share
+    their programs (dropped after each, their ten took 41 s warm instead of 16)."""
+    yield
+    if request.node.get_closest_marker("slow"):
+        drop_compiled_programs()
+
+
+def _fp32_request(analytic, method, pricing):
+    """`_request`'s job for `analytic` under the float32 profile; on `pricing`'s engines, with the
+    option trades they reach, when it is given."""
     request = _request((analytic,))
     config = dataclasses.replace(request.config, precision=Precision(profile="float32"))
     if pricing is not None:
@@ -143,11 +159,39 @@ def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic, method, 
             t for t in _option_trades(pricing) if t.trade_id not in held))
     if method != "Bump":
         config = dataclasses.replace(config, sensitivity=GreeksConfig(method=method))
-    request = dataclasses.replace(request, config=config)
+    return dataclasses.replace(request, config=config)
+
+
+@pytest.mark.usefixtures("_drop_compiled_programs_after_each_case")
+@pytest.mark.parametrize("analytic, method, pricing",
+                         [pytest.param(a, "Bump", None, id=a) for a in ANALYTICS] + _matrix_params())
+def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic, method, pricing):
+    """Every analytic under the float32 profile, with 64-bit mode off; and on every pricing engine,
+    with each option kind it reaches (`_matrix_params`)."""
+    request = _fp32_request(analytic, method, pricing)
     # Disabling x64 is a test instrument only. Production never toggles it per job.
     with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(False), warnings.catch_warnings():
         warnings.filterwarnings("error", message="Explicitly requested dtype.*")
         result = run(request)
+    _assert_float32(result)
+
+
+@pytest.mark.usefixtures("_drop_compiled_programs_after_each_case")
+@pytest.mark.parametrize("analytic, method, pricing", _matrix_params(slow_cases=SLOW_WITH_X64))
+def test_fp32_analytics_on_every_engine_with_x64_on(analytic, method, pricing):
+    """The engine matrix as production runs it: 64-bit mode on (`engine` turns it on when
+    imported) and every run under strict promotion, so a float64 value left in a float32 run's
+    arithmetic is an `ImplicitPromotionError`. With 64-bit mode off, as in the test above, no
+    float64 value exists to be left: the Jamshidian European's terms, float64 in float32 runs
+    until 2026-12-08, passed there and failed here."""
+    request = _fp32_request(analytic, method, pricing)
+    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(True):
+        result = run(request)
+    _assert_float32(result)
+
+
+def _assert_float32(result):
+    """Each of `result`'s figures is float32 (and finite where it is a value)."""
     if result.portfolio:
         assert result.portfolio.npv_cube.dtype == jnp.float32
         assert np.isfinite(result.portfolio.base_npv)

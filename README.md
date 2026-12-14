@@ -166,7 +166,10 @@ engine/
   precision/          precision policies and low-precision storage
   run/                the run request: the single entry point for every analytic
   api/                the HTTP server and engine worker
+dataset/              large test portfolios: public swap repository trades and synthetic ones
 ```
+
+See [dataset/README.md](dataset/README.md) to build a run request from real or synthetic trades.
 
 ## Documentation
 
