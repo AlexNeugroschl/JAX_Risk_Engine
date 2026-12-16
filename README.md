@@ -169,7 +169,7 @@ engine/
 dataset/              synthetic market data and portfolios, as complete run requests
 ```
 
-See [dataset/README.md](dataset/README.md) to generate a market and a portfolio for any analytic.
+See [Creating Datasets](docs/getting-started/datasets.md) to generate a test portfolio with market data and run it.
 
 ## Documentation
 

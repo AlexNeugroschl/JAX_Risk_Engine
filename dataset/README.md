@@ -1,47 +1,14 @@
-# Datasets
+# Dataset reference
 
-Synthetic market data and portfolios of swaps and swaptions for the engine, in USD, EUR, GBP and
-JPY. Each build is a complete run request: the market, the trades and the configuration every
-requested analytic needs, ready for `POST /runs`.
+The options, methods, sources and limits of the synthetic dataset generator. **To create and use a
+dataset, start with the guide: [Creating Datasets](../docs/getting-started/datasets.md).**
 
-Nothing here is a real trade or a real day's data. The *statistics* are real: curve shapes, how
-curves move, trade sizes and lengths, and product mix are measured on public data and committed in
-[reference.json](reference.json). Builds work offline and are reproducible from a seed.
-
-```bash
-# 1,000 trades on the reference market, to value today
-python -m dataset build --trades 1000
-
-# Exactly 500 swaps, 300 European and 200 American swaptions
-python -m dataset build --mix swap=500,european=300,american=200
-
-# The first book for every analytic
-python -m dataset build --trades 1000 --analytics npv,exposure,sensitivities,market_risk,calibration
-
-# Another plausible market, and one request per counterparty
-python -m dataset build --trades 5000 --state random --seed 7 --counterparties 10
-
-# 1,000 plausible markets, one JSON object per line
-python -m dataset markets --count 1000
-```
-
-A build writes `dataset/data/built/<name>/` (gitignored):
-
-- `request.json`: the request body. With several counterparties, one file each
-  (`request_cp001.json`, ...), because the engine values a request as one netting set.
-- `market.json`: the market alone.
-- `manifest.json`: the settings, and what the book holds.
-
-To run one from Python:
-
-```python
-import json
-from engine.api.requests import RunRequestSchema
-from engine.run import run
-
-body = json.load(open("dataset/data/built/1000_base_seed0/request.json"))
-result = run(RunRequestSchema.model_validate(body).check())
-```
+Nothing generated here is a real trade or a real day's data. The statistics behind it are measured on
+public data and committed in [reference.json](reference.json); builds work offline and are
+reproducible from a seed. A build writes `dataset/data/built/<name>/` (gitignored): `request.json`, or
+one `request_cp001.json` and so on per counterparty, because the engine values a request as one netting
+set; `market.json`; and `manifest.json`. `python -m dataset markets` writes random markets alone, one
+JSON object per line.
 
 ## Build options
 
