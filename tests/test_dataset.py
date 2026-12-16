@@ -182,10 +182,35 @@ def test_trades_are_split_over_counterparties_that_lean():
 @pytest.mark.parametrize("options, message", [
     ({"trades": 0}, "at least 1"), ({"trades": 5, "currencies": ("CHF",)}, "currencies must be some of"),
     ({"trades": 5, "styles": {"asian_swaption": 1.0}}, "styles must be some of"),
-    ({"trades": 5, "max_age_years": -1.0}, "must not be negative")])
+    ({"trades": 5, "max_age_years": -1.0}, "must not be negative"),
+    ({"mix": {"bond": 5}}, "mix must name some of"), ({"mix": {"swap": -1}}, "whole numbers"),
+    ({"mix": {"swap": 2.5}}, "whole numbers"), ({"mix": {"swap": 0}}, "at least 1"),
+    ({"mix": {"swap": 5}, "trades": 6}, "give one of them")])
 def test_a_book_that_cannot_be_made_is_refused(options, message):
     with pytest.raises(ValueError, match=message):
         trades.BookSpec(**options)
+
+
+def test_a_mix_gives_exactly_the_trades_asked_for(tmp_path):
+    command.main(["build", "--mix", "swap=50,european=30,american=20,bermudan=0", "--counterparties", "2",
+                  "--out", str(tmp_path)])
+    built = tmp_path / "swap50_european30_american20_bermudan0_base_seed0"
+    manifest = json.loads((built / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["book"]["by_product"] == {"swap": 50, "european_swaption": 30, "american_swaption": 20}
+    assert manifest["settings"]["trades"] == 100 and "products" not in manifest["settings"]
+    book = [t for path in built.glob("request*.json") for t in json.loads(path.read_text(encoding="utf-8"))["portfolio"]]
+    assert len({t["trade_id"] for t in book}) == 100
+    assert len({t["currency"] for t in book}) > 1
+
+
+@pytest.mark.parametrize("arguments, message", [
+    (["--mix", "swap=5", "--trades", "5"], "leave out --trades"),
+    (["--mix", "swap=5", "--styles", "american=1"], "leave out --styles"),
+    (["--mix", "swap=half"], "whole number"), (["--mix", "swap=5,swap=6"], "once")])
+def test_a_mix_that_is_unclear_is_refused(arguments, message, capsys):
+    with pytest.raises(SystemExit):
+        command.main(["build", *arguments])
+    assert message in capsys.readouterr().err
 
 
 # --- requests ----------------------------------------------------------------------------------

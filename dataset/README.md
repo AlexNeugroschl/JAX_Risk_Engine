@@ -12,7 +12,10 @@ curves move, trade sizes and lengths, and product mix are measured on public dat
 # 1,000 trades on the reference market, to value today
 python -m dataset build --trades 1000
 
-# The same book for every analytic
+# Exactly 500 swaps, 300 European and 200 American swaptions
+python -m dataset build --mix swap=500,european=300,american=200
+
+# The first book for every analytic
 python -m dataset build --trades 1000 --analytics npv,exposure,sensitivities,market_risk,calibration
 
 # Another plausible market, and one request per counterparty
@@ -44,7 +47,8 @@ result = run(RunRequestSchema.model_validate(body).check())
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--trades` | 1000 | Number of trades |
+| `--trades` | 1000 | Number of trades, in the market's proportions (about 88% swaps) |
+| `--mix` | none | Exact numbers of `swap`, `european`, `bermudan`, `american` instead. Replaces `--trades`, `--products` and `--styles` |
 | `--analytics` | `npv` | Any of `npv`, `exposure`, `sensitivities`, `market_risk`, `calibration` |
 | `--state` | `base` | `base`: the reference day's market. `random`: another plausible one, drawn from the seed |
 | `--asof` | the reference day | Any TARGET business day |

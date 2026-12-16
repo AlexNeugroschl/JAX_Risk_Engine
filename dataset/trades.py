@@ -14,7 +14,8 @@ remaining life comes closest to the CFTC's.
 **How many of each.** The CFTC publishes notional outstanding, not trade counts. A product and
 currency's share of the trades is its notional outstanding over the mean size of its living
 trades: short swaps are some fifty times larger than long ones, so equal notionals are very
-different counts.
+different counts. `BookSpec.mix` sets the number of each trade type instead, and leaves only the
+currencies, and overnight against fixed-float swaps, to these shares.
 
 **Terms.** Swaps are struck at par; swaption strikes are the forward swap rate plus the distance
 seen in real trades (most within a few basis points). Compounded overnight swaps are booked on the
@@ -29,7 +30,7 @@ alike, physical settlement, and trades that arrive and end early at steady rates
 """
 import collections
 import dataclasses
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import ORE
@@ -42,6 +43,8 @@ from engine.instruments.schedules import SPOT_LAG_DAYS, SWAP_CALENDAR, build_van
 
 PRODUCTS = ("OIS", "Fixed-Float", "Swaption")
 STYLES = ("european_swaption", "bermudan_swaption", "american_swaption")
+#: Every trade type of a book, as the request's `trade_type` names it.
+TRADE_TYPES = ("swap", *STYLES)
 #: Living trades a product's mean size is estimated on.
 SIZE_SAMPLE = 20000
 #: An option's first exercise, and a swap's last day, are at least this many days ahead.
@@ -56,7 +59,8 @@ DAYS = 365.25
 
 @dataclasses.dataclass(frozen=True)
 class BookSpec:
-    trades: int
+    """What a book holds: `trades` of them in the market's proportions, or exactly `mix`."""
+    trades: int = 0
     seed: int = 0
     currencies: Tuple[str, ...] = CURRENCIES
     products: Tuple[str, ...] = PRODUCTS
@@ -67,11 +71,23 @@ class BookSpec:
     #: Shares of the swaptions by exercise style.
     styles: Mapping[str, float] = dataclasses.field(
         default_factory=lambda: dict(zip(STYLES, (0.7, 0.2, 0.1))))
+    #: Exact numbers by trade type (`TRADE_TYPES`), e.g. `{"swap": 500, "american_swaption": 200}`.
+    #: Takes the place of `trades` (their sum), `products` and `styles`.
+    mix: Optional[Mapping[str, int]] = None
     counterparties: int = 1
     #: Each counterparty's share of payer trades is Beta(c, c): larger is closer to one half.
     direction_concentration: float = 4.0
 
     def __post_init__(self):
+        if self.mix is not None:
+            if not self.mix or set(self.mix) - set(TRADE_TYPES):
+                raise ValueError(f"mix must name some of {list(TRADE_TYPES)}; got {list(self.mix)}")
+            if min(self.mix.values()) < 0 or any(int(n) != n for n in self.mix.values()):
+                raise ValueError(f"mix must give whole numbers of trades; got {dict(self.mix)}")
+            total = sum(self.mix.values())
+            if self.trades not in (0, total):
+                raise ValueError(f"trades is {self.trades} but mix holds {total}; give one of them")
+            object.__setattr__(self, "trades", total)
         for name, allowed in (("currencies", CURRENCIES), ("products", PRODUCTS), ("styles", STYLES)):
             values = list(getattr(self, name))
             if not values or set(values) - set(allowed):
@@ -181,6 +197,24 @@ def cell_shares(spec: BookSpec) -> Dict[Tuple[str, str], float]:
     return {cell: n / total for cell, n in counts.items()}
 
 
+def _cells(rng, spec: BookSpec) -> List[Tuple[BookSpec, str, str, int]]:
+    """The trades to make, as `(spec, product, currency, count)`: the whole book in its market
+    shares, or each trade type of the mix in its own."""
+    if spec.mix is None:
+        parts = [spec]
+    else:
+        parts = [dataclasses.replace(spec, mix=None, trades=int(count),
+                                     **({"products": ("OIS", "Fixed-Float")} if kind == "swap"
+                                        else {"products": ("Swaption",), "styles": {kind: 1.0}}))
+                 for kind, count in spec.mix.items() if count]
+    cells = []
+    for part in parts:
+        shares = cell_shares(part)
+        counts = rng.multinomial(part.trades, list(shares.values()))
+        cells += [(part, *cell, int(count)) for cell, count in zip(shares, counts)]
+    return cells
+
+
 # --- the trades --------------------------------------------------------------------------------
 
 def _round_notional(value: float) -> float:
@@ -209,9 +243,7 @@ def generate(spec: BookSpec, market: SyntheticMarket) -> List[List[dict]]:
                          f"of history; the market has {len(market.dates)}")
     rng = np.random.default_rng([spec.seed, 2])
     asof = ore_date(market.asof)
-    shares = cell_shares(spec)
-    cells = list(shares)
-    counts = rng.multinomial(spec.trades, list(shares.values()))
+    cells = _cells(rng, spec)
     spots = market.fx_spots()
 
     # Counterparties of unequal size, the k-th largest about 1/k of the largest, none empty.
@@ -222,13 +254,13 @@ def generate(spec: BookSpec, market: SyntheticMarket) -> List[List[dict]]:
     payer_share = rng.beta(spec.direction_concentration, spec.direction_concentration, size=spec.counterparties)
 
     books, n = [[] for _ in range(spec.counterparties)], 0
-    for (product, currency), count in zip(cells, counts):
+    for part, product, currency, count in cells:
         if count == 0:
             continue
         # A few to spare: rolling dates to business days ends some trades a day or two early.
-        living = _living(rng, spec, product, currency, int(count) + 50)
+        living = _living(rng, part, product, currency, count + 50)
         made = 0
-        for k in range(int(count) + 50):
+        for k in range(count + 50):
             if made == count:
                 break
             draw = {key: values[k].item() for key, values in living.items()}
