@@ -1,21 +1,27 @@
 """
-`dataset/`: cleaning swap repository reports, curves from par quotes, the Weekly Swaps Report
-mix, synthetic portfolios and the run requests built from them. Offline: every input is made
-here, in the published formats.
+`dataset/`: the synthetic markets, books and run requests, and the reading of the public data
+behind them. Offline: the generator reads its committed statistics, and the readers read data
+made here in the published formats.
 """
 import ast
+import io
 import json
 import math
 import pathlib
 import zipfile
 
+import numpy as np
+import ORE
 import pandas as pd
 import pytest
 
-from dataset import curves, ddr, portfolio, synthetic, wsr
+from dataset import CURRENCIES, __main__ as command, calibrate, curves, market, reference, request, trades
+from engine.instruments.schedules import SWAP_CALENDAR
+from engine.run import ANALYTICS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-ASOF = "2026-12-11"
+ASOF = reference()["asof"]
+EVERY_STYLE = dict.fromkeys(trades.STYLES, 1.0)
 
 
 def test_the_engine_never_imports_dataset():
@@ -30,241 +36,290 @@ def test_the_engine_never_imports_dataset():
     assert offenders == []
 
 
-# --- DDR reports -------------------------------------------------------------------------------
-
-#: The published columns `ddr.clean` reads (a report has about a hundred more).
-REPORT_COLUMNS = (
-    "Dissemination Identifier", "Original Dissemination Identifier", "Action type", "Event type", "Cleared",
-    "Execution Timestamp", "Effective Date", "Expiration Date", "Maturity date of the underlier",
-    "Notional amount-Leg 1", "Fixed rate-Leg 1", "Fixed rate-Leg 2", "Option Premium Amount", "Option Premium Currency",
-    "Strike Price", "Fixed rate day count convention-leg 1", "Fixed rate day count convention-leg 2",
-    "Floating rate reset frequency period-leg 1", "Floating rate reset frequency period-leg 2",
-    "Floating rate reset frequency period multiplier-leg 1", "Floating rate reset frequency period multiplier-leg 2",
-    "Floating rate payment frequency period-Leg 1", "Floating rate payment frequency period-Leg 2",
-    "Floating rate payment frequency period multiplier-Leg 1", "Floating rate payment frequency period multiplier-Leg 2",
-    "UPI Underlier Name", "Embedded Option type", "Package indicator", "UPI FISN",
-)
-
-
-def _report_row(ident, fisn, **fields):
-    row = dict.fromkeys(REPORT_COLUMNS, "")
-    row.update({"Dissemination Identifier": ident, "Action type": "NEWT", "Event type": "TRAD", "UPI FISN": fisn,
-                "Execution Timestamp": "2026-12-10T15:00:00Z", "Effective Date": "2026-12-14",
-                "Expiration Date": "2031-12-14", "Notional amount-Leg 1": "10,000,000", "Cleared": "I",
-                "Package indicator": "FALSE"})
-    row.update(fields)
-    return row
-
-
-@pytest.fixture
-def report(tmp_path):
-    rows = [
-        _report_row("1", "NA/Swap OIS USD", **{"Fixed rate-Leg 1": "0.0443", "UPI Underlier Name": "USD-SOFR-COMPOUND",
-                                               "Fixed rate day count convention-leg 1": "A004"}),
-        _report_row("2", "NA/Swap Fxd Flt EUR", **{"Fixed rate-Leg 2": "0.0317", "Notional amount-Leg 1": "250,000,000+",
-                                                   "Floating rate reset frequency period-leg 1": "MNTH",
-                                                   "Floating rate reset frequency period multiplier-leg 1": "6"}),
-        _report_row("3", "NA/O Opt Epn OIS USD", **{"Strike Price": "0.0451", "Expiration Date": "2028-12-11",
-                                                    "Maturity date of the underlier": "2038-12-13",
-                                                    "Option Premium Amount": "3,010,000",
-                                                    "Option Premium Currency": "USD"}),
-        _report_row("4", "NA/Swap Basis USD"),
-        _report_row("5", "NA/Swap Fxd Flt USD", **{"Fixed rate-Leg 1": "0.04", "Embedded Option type": "OPET"}),
-        _report_row("6", "NA/Swap OIS GBP", **{"Fixed rate-Leg 1": "0.046"}),
-        _report_row("7", "NA/Swap OIS GBP", **{"Action type": "EROR", "Original Dissemination Identifier": "6"}),
-        _report_row("8", "NA/Swap OIS USD", **{"Action type": "MODI", "Fixed rate-Leg 1": "0.05"}),
-        _report_row("9", "NA/Swap Fxd Flt JPY", **{"Fixed rate-Leg 1": "0.01", "Fixed rate-Leg 2": "0.02"}),
-    ]
-    path = tmp_path / "CFTC_CUMULATIVE_RATES_2026_12_10.zip"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("CFTC_CUMULATIVE_RATES_2026_12_10.csv", pd.DataFrame(rows).to_csv(index=False))
-    return path
-
-
-def test_parse_amount_reads_the_cap_marker():
-    assert ddr.parse_amount("783,392,701+") == (783392701.0, True)
-    assert ddr.parse_amount("40,000,000") == (40e6, False)
-    assert math.isnan(ddr.parse_amount("")[0])
-
-
-def test_clean_keeps_the_priced_new_trades_and_counts_every_other_row(report):
-    cleaned, dropped = ddr.clean(ddr.read_report(report))
-    rows = cleaned.set_index("dissemination_id")
-    assert list(rows.index) == ["1", "2", "3"]
-    assert rows.loc["1", ["product", "style", "currency", "fixed_rate", "index_tenor_months", "day_count_code"]].tolist() \
-        == ["swap", "OIS", "USD", 0.0443, 12, "A004"]
-    assert rows.loc["2", ["style", "fixed_rate", "index_tenor_months", "notional", "notional_capped"]].tolist() \
-        == ["FxdFlt", 0.0317, 6, 250e6, True]
-    assert rows.loc["3", ["product", "exercise_date", "maturity_date", "fixed_rate", "premium"]].tolist() \
-        == ["european_swaption", "2028-12-11", "2038-12-13", 0.0451, 3.01e6]
-    assert dropped == {"product not priced": 1, "embedded option (exercise schedule not published)": 1,
-                       "cancelled or terminated later in these files": 1, "lifecycle event (EROR)": 1,
-                       "lifecycle event (MODI)": 1, "not one fixed leg": 1}
-
-
-def test_a_cleaned_table_reads_back_as_written(report, tmp_path):
-    cleaned, _ = ddr.clean(ddr.read_report(report))
-    path = tmp_path / "clean.csv.gz"
-    cleaned.to_csv(path, index=False)
-    again = ddr.load_clean([path])
-    assert again["dissemination_id"].tolist() == ["1", "2", "3"]
-    assert again["exercise_date"].tolist() == ["", "", "2028-12-11"]
-    assert again["notional_capped"].tolist() == [False, True, False]
-
-
 # --- curves ------------------------------------------------------------------------------------
 
 OIS = {0.25: 0.040, 0.5: 0.041, 1.0: 0.042, 2.0: 0.041, 5.0: 0.040, 10.0: 0.042, 30.0: 0.045}
 IBOR = {1.0: 0.045, 2.0: 0.044, 5.0: 0.043, 10.0: 0.044, 30.0: 0.046}
 
 
-def test_a_single_curve_reprices_its_par_quotes():
-    curve = curves.bootstrap(OIS)
-    for tenor, rate in OIS.items():
-        assert curves.par_rate(curve, curve, 0.0, tenor)[0] == pytest.approx(rate, abs=1e-12)
-    assert curve.times[0] == 0.0 and list(curve.times) == sorted(curve.times)
-
-
-def test_a_forwarding_curve_reprices_its_quotes_over_the_discount_curve():
+def test_a_bootstrapped_curve_reprices_its_par_quotes():
     discount = curves.bootstrap(OIS)
     forward = curves.bootstrap(IBOR, discount)
+    for tenor, rate in OIS.items():
+        assert curves.par_rate(discount, discount, 0.0, tenor) == pytest.approx(rate, abs=1e-12)
     for tenor, rate in IBOR.items():
-        assert curves.par_rate(discount, forward, 0.0, tenor)[0] == pytest.approx(rate, abs=1e-12)
-    assert forward.zero(5.0) > discount.zero(5.0)
+        assert curves.par_rate(discount, forward, 0.0, tenor) == pytest.approx(rate, abs=1e-12)
 
 
-def test_par_quotes_are_medians_of_spot_starting_swaps():
-    def swap(rate, effective="2026-12-14", maturity="2031-12-14"):
-        return {"product": "swap", "currency": "USD", "style": "OIS", "index_tenor_months": 12, "fixed_rate": rate,
-                "execution_date": "2026-12-10", "effective_date": effective, "maturity_date": maturity}
+def test_a_curve_discounts_as_the_engines_zero_curve():
+    from engine.market_data.curves import ZeroCurve, discount
+    from engine.market_data.market import ZeroCurveConfig
 
-    frame = pd.DataFrame([swap(0.040), swap(0.041), swap(0.050), swap(0.030, effective="2027-12-14",
-                                                                       maturity="2032-12-14"),
-                          swap(0.045, maturity="2033-06-14")])
-    assert curves.par_quotes(frame, "USD", "OIS") == {5.0: 0.041}
-    assert curves.par_quotes(frame, "USD", "OIS", min_trades=4) == {}
+    curve = market.simulate(ASOF, 1, "random").curve("USD")
+    times = np.array([0.0, 0.1, 0.25, 3.7, 29.0, 40.0, 47.5])
+    theirs = discount(ZeroCurve.from_config(ZeroCurveConfig(list(curve.times), list(curve.rates))), times)
+    np.testing.assert_allclose(curve.df(times), np.asarray(theirs), rtol=1e-12)
 
 
-def test_fx_spots_cross_the_ecb_rates_into_usd(tmp_path):
-    path = tmp_path / "exr.csv"
-    path.write_text("CURRENCY,TIME_PERIOD,OBS_VALUE\nUSD,2026-12-10,1.08\nUSD,2026-12-11,1.10\nGBP,2026-12-11,0.85\n"
-                    "USD,2026-12-14,9.99\n", encoding="utf-8")
-    spots = curves.fx_spots_from_ecb(path, ["USD", "EUR", "GBP"], ASOF)
-    assert spots == {"EURUSD": 1.1, "GBPUSD": pytest.approx(1.10 / 0.85)}
+def test_the_svensson_fit_recovers_a_svensson_curve():
+    times = np.array([0.1, 0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30])
+    rates = curves.svensson((0.04, -0.01, 0.02, 0.015, 1.5, 9.0), times)
+    np.testing.assert_allclose(curves.svensson(curves.fit_svensson(times, rates), times), rates, atol=2e-4)
 
 
-# --- the Weekly Swaps Report -------------------------------------------------------------------
+# --- markets -----------------------------------------------------------------------------------
 
-def _wsr_page(mix):
-    def table(rows):
-        return "<table>" + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows) + "</table>"
-
-    ccys = list(next(iter(mix["by_currency"].values())))
-    by_ccy = [["Product<sup>1</sup>"] + [f"{c}<sup>3</sup>" if c == "USD" else c for c in ccys] + ["Total"]]
-    by_ccy += [[p + ("*" if p == "OTHER" else "")] + [f"{v:,}" for v in row.values()] + ["0"]
-               for p, row in mix["by_currency"].items()] + [["TOTAL"] + ["0"] * (len(ccys) + 1)]
-    by_tenor = [["Product"] + [f"{b} 4" if b == "0-3" else b for b in wsr.TENOR_BUCKETS] + ["Total"]]
-    by_tenor += [[p] + [f"{v:,}" for v in row.values()] + ["0"] for p, row in mix["by_tenor"].items()]
-    by_tenor += [["TOTAL"] + ["0"] * 7]
-    return ("<h1>Gross Notional Outstanding - Interest Rate (Millions of USD) - 11/20/2026</h1>"
-            + table([["Product", "Cleared", "Uncleared", "Total"], ["OIS", "1", "2", "3"]]) + table(by_ccy)
-            + table(by_tenor))
+def test_the_base_market_is_the_reference_days():
+    base = market.simulate(ASOF, seed=3)
+    for ccy in CURRENCIES:
+        np.testing.assert_allclose(base.rates(ccy)[0], curves.svensson(reference()["curves"][ccy]["discount"],
+                                                                       market.PILLARS), atol=1e-12)
+    assert base.fx_spots() == pytest.approx(reference()["fx_spots"])
+    assert base.wire() == market.simulate(ASOF, seed=4).wire()
 
 
-def test_the_weekly_swaps_report_page_parses_to_its_mix():
-    mix = wsr.parse(_wsr_page(wsr.DEFAULT_MIX))
-    assert mix["report_date"] == "2026-11-20"
-    assert mix["by_currency"] == wsr.DEFAULT_MIX["by_currency"]
-    assert mix["by_tenor"] == wsr.DEFAULT_MIX["by_tenor"]
+def test_random_markets_are_plausible_distinct_and_reproducible():
+    states = [market.simulate(ASOF, seed, "random") for seed in range(60)]
+    assert all(market.market_problems(s) == [] for s in states)
+    assert market.simulate(ASOF, 7, "random").wire() == states[7].wire()
+    slopes = np.array([s.rates("USD")[0, 8] - s.rates("USD")[0, 4] for s in states])     # 10y less 2y
+    assert (slopes < -0.002).any() and (slopes > 0.002).any()
 
 
-def test_other_currencies_take_the_reports_other_share():
-    shares = synthetic.currency_weights(wsr.DEFAULT_MIX, "OIS", ("CAD", "CHF"))
-    row = wsr.DEFAULT_MIX["by_currency"]["OIS"]
+def test_an_implausible_market_is_named():
+    base = market.simulate(ASOF)
+    base.factors = base.factors + np.eye(len(base.factors[0]))[0] * 0.5
+    falling = np.linspace(0.02, 0.001, 11)[:, None] * np.ones(7)
+    bad = market.SyntheticMarket(ASOF, "base", 0, base.dates, base.factors, {**base.volatilities, "EUR": falling})
+    problems = " ".join(market.market_problems(bad))
+    assert "USD discount" in problems and "EUR: the swaption variance falls with expiry" in problems
+
+
+def test_a_history_ends_today_and_moves_as_the_real_curves_did():
+    """Daily volatility, correlation, fat tails and clustering over forty simulated years."""
+    dynamics = reference()["dynamics"]
+    histories = [market.simulate(ASOF, seed, days=2600) for seed in range(4)]
+    assert histories[0].wire() == market.simulate(ASOF).wire()
+    dates = [ORE.Date(int(s)) for s in histories[0].dates[-300:]]
+    assert dates == sorted(dates) and all(SWAP_CALENDAR.isBusinessDay(d) for d in dates)
+    moves = np.concatenate([np.diff(h.factors, axis=0) for h in histories])
+    np.testing.assert_allclose(moves.std(axis=0) / dynamics["daily_volatility"], 1.0, atol=0.15)
+    np.testing.assert_allclose(np.corrcoef(moves, rowvar=False), dynamics["correlation"], atol=0.12)
+    scaled = moves / moves.std(axis=0)
+    assert np.all((scaled ** 4).mean(axis=0) > 3.5)
+    squares = np.diff(histories[0].factors, axis=0)[:, 0] ** 2
+    assert np.corrcoef(squares[1:], squares[:-1])[0, 1] > 0.03
+
+
+def test_a_market_needs_a_business_day():
+    with pytest.raises(ValueError, match="not a TARGET business day"):
+        market.simulate("2026-12-12")
+
+
+# --- books -------------------------------------------------------------------------------------
+
+def _book(count, seed=0, state="base", **options):
+    spec = trades.BookSpec(trades=count, seed=seed, **options)
+    today = market.simulate(ASOF, seed, state, trades.history_days(spec.max_age_years))
+    return trades.generate(spec, today), today
+
+
+def test_a_book_is_reproducible_complete_and_alive():
+    books, today = _book(400, styles=EVERY_STYLE)
+    assert books == _book(400, styles=EVERY_STYLE)[0] != _book(400, seed=1, styles=EVERY_STYLE)[0]
+    book, = books
+    assert len(book) == len({t["trade_id"] for t in book}) == 400
+    assert {t["trade_type"] for t in book} == {"swap", *trades.STYLES}
+    assert {t["currency"] for t in book} == set(CURRENCIES)
+    for t in book:
+        ends = t.get("exercise_date") or t.get("first_exercise_date") or t.get("exercise_dates", [t["maturity_date"]])[0]
+        assert ends > ASOF and t["notional"] > 0.0
+
+
+def test_a_swaps_past_fixings_are_the_histories():
+    """Every floating coupon fixed before today and still unpaid has its fixing, read off the
+    simulated curve of that day."""
+    (book,), today = _book(300, products=("OIS", "Fixed-Float"))
+    old = [t for t in book if t["effective_date"] < ASOF]
+    assert old and all(t.get("fixings") for t in old)
+    for t in old[:20]:
+        for day, rate in t["fixings"].items():
+            assert day < ASOF
+            curve = today.curve(t["currency"], t["index_tenor_months"],
+                                today.day_index(market.ore_date(day).serialNumber()))
+            tau = t["index_tenor_months"] / 12
+            assert rate == pytest.approx((1 / curve.df(tau) - 1) / tau, abs=1e-8)
+
+
+def test_short_swaps_are_far_larger_than_long_ones():
+    (book,), _ = _book(3000, products=("OIS",), currencies=("USD",), max_age_years=0.0)
+    years = np.array([(market.ore_date(t["maturity_date"]) - market.ore_date(t["effective_date"])) / 365 for t in book])
+    size = np.array([t["notional"] for t in book])
+    assert np.median(size[years < 0.3]) > 10 * np.median(size[years > 10])
+
+
+def test_the_books_notional_is_shared_as_the_cftcs():
+    """By product and currency, over the mean sizes the counts were derived from."""
+    spec = trades.BookSpec(trades=1)
+    shares = trades.cell_shares(spec)
+    outstanding = reference()["outstanding"]["by_currency"]
     assert sum(shares.values()) == pytest.approx(1.0)
-    assert shares["CAD"] == pytest.approx(row["Other"] / 2 / sum(row.values()))
-    assert "Other" not in shares
+    rng = np.random.default_rng(5)
+    notional = {cell: s * trades._living(rng, spec, *cell, 20000)["usd"].mean() for cell, s in shares.items()}
+    total, real = sum(notional.values()), sum(v for row in outstanding.values() for v in row.values())
+    for (product, ccy), value in notional.items():
+        assert value / total == pytest.approx(outstanding[product][ccy] / real, rel=0.15, abs=0.002)
 
 
-# --- synthetic portfolios ----------------------------------------------------------------------
-
-#: A mix of swaptions and overnight swaps only, so a small portfolio holds every option style.
-OPTIONS_MIX = {"by_currency": {"OIS": {"USD": 1.0, "EUR": 1.0}, "Swaption": {"USD": 2.0, "EUR": 1.0}},
-               "by_tenor": {p: dict.fromkeys(wsr.TENOR_BUCKETS, 1.0) for p in ("OIS", "Swaption")}}
-
-
-def _spec(trades=60, seed=3, mix=OPTIONS_MIX):
-    return synthetic.Spec(trades=trades, asof=ASOF, seed=seed, mix=mix, other_currencies=(),
-                          option_styles={"european_swaption": 1, "bermudan_swaption": 1, "american_swaption": 1})
+def test_trades_are_split_over_counterparties_that_lean():
+    books, _ = _book(600, counterparties=5, products=("OIS",))
+    assert sum(map(len, books)) == 600 and all(books)
+    assert all(t["trade_id"].startswith(f"cp{i + 1:03d}-") for i, book in enumerate(books) for t in book)
+    payers = [np.mean([t["payer"] for t in book]) for book in books]
+    assert max(payers) - min(payers) > 0.1
 
 
-def test_a_synthetic_portfolio_is_reproducible_from_its_seed():
-    market = synthetic.synthetic_market(ASOF, ["USD", "EUR"])
-    first = synthetic.generate(_spec(), market)
-    assert first == synthetic.generate(_spec(), market)
-    assert first != synthetic.generate(_spec(seed=4), market)
+@pytest.mark.parametrize("options, message", [
+    ({"trades": 0}, "at least 1"), ({"trades": 5, "currencies": ("CHF",)}, "currencies must be some of"),
+    ({"trades": 5, "styles": {"asian_swaption": 1.0}}, "styles must be some of"),
+    ({"trades": 5, "max_age_years": -1.0}, "must not be negative")])
+def test_a_book_that_cannot_be_made_is_refused(options, message):
+    with pytest.raises(ValueError, match=message):
+        trades.BookSpec(**options)
 
 
-def test_every_synthetic_trade_is_accepted_by_the_engine(tmp_path):
-    market = synthetic.synthetic_market(ASOF, ["USD", "EUR"])
-    trades = synthetic.generate(_spec(), market)
-    target = portfolio.write_request("small", market, trades, synthetic.manifest(_spec(), "synthetic"),
-                                     out_dir=tmp_path, log=lambda *_: None)
-    manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["trades"] == 60 and manifest["refused_by_engine"] == {}
-    assert set(manifest["by_product"]) == {"swap", "european_swaption", "bermudan_swaption", "american_swaption"}
-    request = json.loads((target / "request.json").read_text(encoding="utf-8"))
-    assert request["analytics"] == ["npv"] and len(request["portfolio"]) == 60
+# --- requests ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("analytics", [(a,) for a in ANALYTICS] + [tuple(ANALYTICS)])
+def test_every_analytic_gets_the_configuration_it_needs(analytics, tmp_path):
+    """The engine admits the request: nothing it needs is missing, nothing is there unread."""
+    command.main(["build", "--trades", "30", "--styles", "european=1,bermudan=1,american=1", "--samples", "64",
+                  "--analytics", ",".join(analytics), "--max-age-years", "2", "--name", "book", "--out", str(tmp_path)])
+    body = json.loads((tmp_path / "book" / "request.json").read_text(encoding="utf-8"))
+    assert body["analytics"] == list(analytics)
+    assert ("portfolio" in body) == (analytics != ("calibration",))
+    request.RunRequestSchema.model_validate(body).check()
 
 
-def test_the_default_mix_needs_a_market_in_each_of_its_currencies():
-    with pytest.raises(ValueError, match="CAD"):
-        synthetic.generate(synthetic.Spec(trades=5, asof=ASOF, other_currencies=("CAD",)),
-                           synthetic.synthetic_market(ASOF, ["USD", "EUR", "GBP", "JPY", "AUD"]))
+def test_the_rate_and_fx_correlations_are_a_correlation_matrix():
+    models = request._simulation_models(CURRENCIES)
+    names = [f"IR:{c}" for c in CURRENCIES] + [f"FX:{c}USD" for c in CURRENCIES if c != "USD"]
+    matrix = np.eye(len(names))
+    for c in models["correlations"]:
+        i, j = names.index(c["factor1"]), names.index(c["factor2"])
+        matrix[i, j] = matrix[j, i] = c["value"]
+    assert np.linalg.eigvalsh(matrix)[0] > 0.0 and len(models["correlations"]) == 21
 
 
-def test_a_trade_the_engine_refuses_is_counted_not_written():
-    market = synthetic.synthetic_market(ASOF, ["USD"])
-    good = synthetic.generate(_spec(trades=3, mix={"by_currency": {"OIS": {"USD": 1}},
-                                                    "by_tenor": {"OIS": {"12-24": 1}}}), market)
-    bad = dict(good[0], trade_id="bad", maturity_date="2026-12-01")
-    american = {"trade_type": "american_swaption", "trade_id": "one-day-window", "notional": 1e6, "fixed_rate": 0.04,
-                "payer": True, "currency": "USD", "effective_date": "2027-12-15", "maturity_date": "2028-12-15",
-                "first_exercise_date": "2027-12-15", "last_exercise_date": "2027-12-15"}
-    kept, refused, examples = portfolio.check_trades(market, good + [bad, american])
-    assert [t["trade_id"] for t in kept] == [t["trade_id"] for t in good]
-    assert sum(refused.values()) == 2
-    assert refused["no calibration helper on the default reference grid"] == 1
+def test_one_request_is_written_per_counterparty(tmp_path):
+    arguments = ["build", "--trades", "40", "--max-age-years", "1", "--name", "book", "--out", str(tmp_path)]
+    command.main(arguments + ["--counterparties", "3"])
+    manifest = json.loads((tmp_path / "book" / "manifest.json").read_text(encoding="utf-8"))
+    assert list(manifest["requests"]) == ["request_cp001.json", "request_cp002.json", "request_cp003.json"]
+    assert sum(manifest["requests"].values()) == manifest["book"]["trades"] == 40
+    command.main(arguments)
+    assert [p.name for p in (tmp_path / "book").glob("request*.json")] == ["request.json"]
 
 
-# --- DDR trades --------------------------------------------------------------------------------
-
-def test_ddr_trades_fill_the_fixings_of_coupons_fixed_before_the_asof_date(report):
-    cleaned, _ = ddr.clean(ddr.read_report(report))
-    market = synthetic.synthetic_market(ASOF, ["USD", "EUR"])
-    trades, skipped, filled = portfolio.ddr_trades(cleaned, market, seed=0)
-    by_id = {t["trade_id"]: t for t in trades}
-    assert set(by_id) == {"ddr-1", "ddr-2", "ddr-3"}
-    # Executed on 2026-12-10, starting at spot on 2026-12-14: the first coupon fixed on 12-10.
-    assert by_id["ddr-1"]["fixings"] == {"2026-12-10": market["currencies"]["USD"]["index_curves"][
-        "USD-SIMINDEX-12M"]["rates"][0]}
-    assert by_id["ddr-3"]["effective_date"] == "2028-12-13" and "fixings" not in by_id["ddr-3"]
-    assert filled["direction"] == 3 and filled["capped notional kept at the cap"] == 1
-    kept, refused, _ = portfolio.check_trades(market, trades)
-    assert len(kept) == 3 and not refused
+def test_many_markets_are_written_one_per_line(tmp_path):
+    path = tmp_path / "markets.jsonl"
+    command.main(["markets", "--count", "5", "--seed", "10", "--out", str(path)])
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines == [market.simulate(ASOF, seed, "random").wire() for seed in range(10, 15)]
+    for body in lines:
+        request.MarketSchema.model_validate(body).to_dataclass()
 
 
 @pytest.mark.slow
-def test_a_built_request_prices(report, tmp_path):
-    """End to end: a request with every product prices to finite values (`engine.run.run`)."""
-    from engine.api.requests import RunRequestSchema
+def test_new_swaps_are_worth_nothing_and_every_option_prices():
+    """Through the engine: swaps struck today are at par, so the curves, conventions and strikes
+    agree with its own; and options of every style calibrate and price on random markets."""
     from engine.run import run
 
-    cleaned, _ = ddr.clean(ddr.read_report(report))
-    market = synthetic.synthetic_market(ASOF, ["USD", "EUR"])
-    trades = synthetic.generate(_spec(trades=8, seed=11), market) + portfolio.ddr_trades(cleaned, market, seed=0)[0]
-    target = portfolio.write_request("priced", market, trades, {}, out_dir=tmp_path, log=lambda *_: None)
-    request = json.loads((target / "request.json").read_text(encoding="utf-8"))
-    result = run(RunRequestSchema.model_validate(request).check())
-    values = list(result.portfolio.base_npv_per_trade)
-    assert len(values) == len(request["portfolio"]) and all(math.isfinite(v) for v in values)
+    def values(body):
+        result = run(request.RunRequestSchema.model_validate(body).check())
+        fx = body["market"]["fx_spots"]
+        usd = [t["notional"] * fx.get(t["currency"] + "USD", 1.0) for t in body["portfolio"]]
+        return np.array(result.portfolio.base_npv_per_trade) / usd
+
+    (book,), today = _book(60, products=("OIS", "Fixed-Float"), max_age_years=0.0)
+    assert np.abs(values(request.build_request(today, book))).max() < 5e-4
+    for seed in (2, 8, 63):                     # the engine's default reversion or solver fails on these
+        (book,), today = _book(25, seed, "random", products=("Swaption",), max_age_years=2.0,
+                               styles=dict(zip(trades.STYLES, (1, 3, 3))))
+        value = values(request.build_request(today, book))
+        assert np.all(np.isfinite(value)) and np.abs(value).max() < 1.0
+
+
+# --- reading the public data -------------------------------------------------------------------
+
+def _report(path, rows):
+    defaults = dict.fromkeys((
+        "Original Dissemination Identifier", "Maturity date of the underlier", "Fixed rate-Leg 1", "Fixed rate-Leg 2",
+        "Strike Price", "Embedded Option type", "Floating rate reset frequency period-leg 1",
+        "Floating rate reset frequency period-leg 2", "Floating rate reset frequency period multiplier-leg 1",
+        "Floating rate reset frequency period multiplier-leg 2"), "")
+    defaults.update({"Action type": "NEWT", "Event type": "TRAD", "Execution Timestamp": "2026-12-10T15:00:00Z",
+                     "Effective Date": "2026-12-14", "Expiration Date": "2031-12-14",
+                     "Notional amount-Leg 1": "10,000,000"})
+    frame = pd.DataFrame([{**defaults, "Dissemination Identifier": str(i), **row} for i, row in enumerate(rows)])
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("report.csv", frame.to_csv(index=False))
+    return path
+
+
+def test_the_trade_reports_are_read_to_new_priced_trades(tmp_path):
+    kept = calibrate.read_trades([_report(tmp_path / "r.zip", [
+        {"UPI FISN": "NA/Swap OIS USD", "Fixed rate-Leg 1": "0.0443"},
+        {"UPI FISN": "NA/Swap Fxd Flt EUR", "Fixed rate-Leg 2": "0.0317", "Notional amount-Leg 1": "250,000,000+",
+         "Floating rate reset frequency period-leg 1": "MNTH",
+         "Floating rate reset frequency period multiplier-leg 1": "6"},
+        {"UPI FISN": "NA/O Opt Epn OIS USD", "Strike Price": "0.0451", "Expiration Date": "2028-12-11",
+         "Maturity date of the underlier": "2038-12-13"},
+        {"UPI FISN": "NA/Swap Basis USD"},
+        {"UPI FISN": "NA/Swap OIS USD", "Fixed rate-Leg 1": "0.04", "Embedded Option type": "OPET"},
+        {"UPI FISN": "NA/Swap OIS GBP", "Fixed rate-Leg 1": "0.046"},
+        {"UPI FISN": "NA/Swap OIS GBP", "Action type": "EROR", "Original Dissemination Identifier": "5"},
+        {"UPI FISN": "NA/Swap OIS USD", "Fixed rate-Leg 1": "0.04", "Effective Date": "2025-01-02"},
+    ])])
+    assert kept[["kind", "currency", "notional", "rate", "option"]].values.tolist() == [
+        ["OIS", "USD", 10e6, 0.0443, False], ["Fixed-Float", "EUR", 250e6, 0.0317, False],
+        ["OIS", "USD", 10e6, 0.0451, True]]
+    assert kept["index_months"].iloc[1] == 6
+    assert kept["length"].iloc[2] == pytest.approx(10.0, abs=0.02) and kept["lag_days"].iloc[2] == 732
+
+
+def test_the_cftc_page_is_read_to_its_totals():
+    numbers = "".join(f"<tr><td>{p}</td>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for p, row in (
+        ("Basis", ("9", "9", "9", "9")), ("Fixed-Float", ("2,056", "63,855", "66", "3,355")),
+        ("OIS", ("103,093", "43,444", "31,472", "14,976")), ("Swaption", ("15,538", "9,050", "2,526", "1,491"))))
+    tenors = "".join(f"<tr><td>{p}</td>" + "<td>1,000</td>" * 6 + "</tr>" for p in ("Fixed-Float", "OIS", "Swaption"))
+    totals = calibrate.outstanding(
+        "<h1>Gross Notional Outstanding - Interest Rate (Millions of USD) - 11/20/2026</h1>"
+        f"<table><tr><td>IRS by Product &amp; Major Currency</td></tr>{numbers}</table>"
+        f"<table><tr><td>IRS by Product &amp; Tenor</td></tr>{tenors}</table>")
+    assert totals["report_date"] == "2026-11-20"
+    assert totals["by_currency"]["OIS"] == {"USD": 103093e6, "EUR": 43444e6, "GBP": 31472e6, "JPY": 14976e6}
+    assert totals["by_tenor_months"]["Swaption"] == dict.fromkeys(("0-3", "3-6", "6-12", "12-24", "24-60", "60+"), 1e9)
+
+
+def test_a_worksheet_is_read_with_the_standard_library():
+    main = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("xl/workbook.xml", f'<workbook {main} xmlns:r="{rel}"><sheets>'
+                                            '<sheet name="4. spot curve" r:id="rId2"/></sheets></workbook>')
+        archive.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId2" '
+                                                       'Target="worksheets/sheet9.xml"/></Relationships>')
+        archive.writestr("xl/worksheets/sheet9.xml", f'<worksheet {main}><sheetData><row r="4"><c r="A4" t="s"><v>0</v>'
+                                                     '</c><c r="B4"><v>0.5</v></c></row></sheetData></worksheet>')
+    assert calibrate._xlsx_sheet(buffer.getvalue(), "4. spot curve") == [{"B": "0.5"}]
+
+
+def test_the_volatility_fit_keeps_a_finite_kurtosis():
+    rng = np.random.default_rng(0)
+    alpha, beta, dof = calibrate._garch_t_fit([rng.standard_t(5, size=1500) * np.exp(np.sin(np.arange(1500) / 80))])
+    growth = 3 * (dof - 2) / (dof - 4) * alpha ** 2 + 2 * alpha * beta + beta ** 2
+    assert alpha > 0.0 and dof > 4.0 and growth <= calibrate.MAX_FOURTH_MOMENT_GROWTH + 1e-9
+    assert math.isfinite(growth)

@@ -1,150 +1,114 @@
 """
-`python -m dataset <command>`: download, clean and build datasets (see `dataset/README.md`).
+`python -m dataset <command>` (see `dataset/README.md`):
 
-    python -m dataset download ddr --start 2026-12-07 --end 2026-12-11
-    python -m dataset download wsr
-    python -m dataset clean ddr --start 2026-12-07 --end 2026-12-11
-    python -m dataset build ddr --asof 2026-12-11 --days 5
-    python -m dataset build synthetic --trades 100000 --asof 2026-12-11
+    python -m dataset build --trades 1000
+    python -m dataset build --trades 1000 --analytics npv,exposure,sensitivities,market_risk,calibration
+    python -m dataset build --trades 5000 --state random --seed 7 --counterparties 10
+    python -m dataset markets --count 1000
+    python -m dataset calibrate --end 2026-12-11
 
-A build downloads and cleans what it needs that is not already in `dataset/data/`. JAX runs on
-the CPU unless `JAX_PLATFORMS` says otherwise: building a dataset prices nothing.
+`build` and `markets` work offline from `dataset/reference.json`; `calibrate` downloads public data
+and rewrites it. JAX runs on the CPU unless `JAX_PLATFORMS` says otherwise: nothing is priced here.
 """
 import argparse
 import datetime as dt
 import json
 import os
-import sys
 from pathlib import Path
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 
-def _date(text: str) -> dt.date:
-    return dt.date.fromisoformat(text)
+def _names(text: str) -> tuple:
+    return tuple(name.strip() for name in text.split(",") if name.strip())
 
 
-def _window(args) -> tuple:
-    end = args.end if getattr(args, "end", None) else args.asof
-    start = args.start if getattr(args, "start", None) else end - dt.timedelta(days=7 * 400)
-    if getattr(args, "days", None):
-        from dataset.download import dates
-        start = end
-        while len(dates(start, end)) < args.days:
-            start -= dt.timedelta(days=1)
-    return start, end
-
-
-def _clean(start: dt.date, end: dt.date, refresh: bool):
-    from dataset import ddr, download
-    paths = download.download_ddr(download.dates(start, end), refresh=refresh)
-    if not paths:
-        sys.exit(f"no DDR reports from {start} to {end}")
-    name = f"ddr_rates_{start:%Y%m%d}_{end:%Y%m%d}"
-    path = ddr.clean_path(name)
-    if refresh or not path.exists():
-        ddr.clean_reports(paths, name)
-    return path
-
-
-def cmd_download(args):
-    from dataset import download
-    if args.source == "ddr":
-        download.download_ddr(download.dates(args.start, args.end), refresh=args.refresh)
-    else:
-        print(download.download_wsr(refresh=args.refresh))
-
-
-def cmd_clean(args):
-    print(_clean(args.start, args.end, args.refresh))
+def _styles(text: str) -> dict:
+    shares = dict(item.split("=") for item in _names(text))
+    return {f"{k.removesuffix('_swaption')}_swaption": float(v) for k, v in shares.items()}
 
 
 def cmd_build(args):
-    from dataset import ddr, download, portfolio, synthetic, wsr
-    analytics = args.analytics.split(",")
-    if args.kind == "ddr":
-        start, end = _window(args)
-        frame = ddr.load_clean([_clean(start, end, args.refresh)])
-        day = args.asof.isoformat()
-        curve_from = (args.asof - dt.timedelta(days=args.curve_days - 1)).isoformat()
-        quotes = frame[(frame["execution_date"] >= curve_from) & (frame["execution_date"] <= day)]
-        currencies = args.currencies.split(",") if args.currencies else None
-        fx = download.download_ecb_fx(currencies or sorted(frame["currency"].unique()),
-                                      args.asof - dt.timedelta(days=10), args.asof, refresh=args.refresh)
-        market, report = portfolio.market_from_ddr(quotes, day, currencies, fx, vols=args.vols)
-        trades, skipped, filled = portfolio.ddr_trades(frame, market, args.seed, args.max_trades)
-        manifest = {"kind": "ddr", "asof": day, "seed": args.seed, "trades_from": [start.isoformat(), end.isoformat()],
-                    "curves_from": [curve_from, day], "sources": ["DTCC PPD CFTC cumulative rates reports",
-                                                                 "ECB euro foreign exchange reference rates"],
-                    "left_out": dict(skipped), "filled_in": dict(filled), "market": report}
-        name = args.name or f"ddr_{args.asof:%Y%m%d}"
-    else:
-        mix = wsr.load(args.mix) if args.mix else wsr.DEFAULT_MIX
-        styles = dict(item.split("=") for item in args.styles.split(","))
-        spec = synthetic.Spec(trades=args.trades, asof=args.asof.isoformat(), seed=args.seed, mix=mix,
-                              other_currencies=tuple(c for c in args.other_currencies.split(",") if c),
-                              option_styles={k: float(v) for k, v in styles.items()})
-        if args.market:
-            market = json.loads(Path(args.market).read_text(encoding="utf-8"))
-            if market["asof"] != spec.asof:
-                sys.exit(f"the market is on {market['asof']}, not {spec.asof}")
-            source = str(args.market)
-        else:
-            needed = sorted({c for p in synthetic.PRICED_PRODUCTS if p in mix["by_currency"]
-                             for c in synthetic.currency_weights(mix, p, spec.other_currencies)})
-            market, source = synthetic.synthetic_market(spec.asof, needed), "synthetic (Nelson-Siegel, static FX)"
-        trades = synthetic.generate(spec, market)
-        manifest = synthetic.manifest(spec, source)
-        name = args.name or f"synthetic_{args.trades}_{args.asof:%Y%m%d}_seed{args.seed}"
-    portfolio.write_request(name, market, trades, manifest, analytics=analytics,
-                            out_dir=Path(args.out) if args.out else None)
+    from dataset import market, request, trades
+
+    spec = trades.BookSpec(trades=args.trades, seed=args.seed, currencies=args.currencies, products=args.products,
+                           max_age_years=args.max_age_years, termination_rate=args.termination_rate, styles=args.styles, counterparties=args.counterparties)
+    days = trades.history_days(args.max_age_years)
+    if "market_risk" in args.analytics:
+        days = max(days, request.RISK_HISTORY_DAYS + request.RISK_HORIZON_DAYS)
+    today = market.simulate(args.asof, args.seed, args.state, days)
+    books = trades.generate(spec, today)
+    settings = {"asof": args.asof, "state": args.state, "seed": args.seed, "trades": args.trades,
+                "currencies": list(spec.currencies), "products": list(spec.products), "styles": dict(spec.styles),
+                "max_age_years": spec.max_age_years, "termination_rate": spec.termination_rate,
+                "counterparties": spec.counterparties,
+                "analytics": list(args.analytics), "samples": args.samples}
+    name = args.name or f"{args.trades}_{args.state}_seed{args.seed}"
+    target, manifest = request.write(name, today, books, args.analytics, args.samples, settings,
+                                     Path(args.out) if args.out else None)
+    print(f"{target}: {len(manifest['requests'])} request(s), {json.dumps(manifest['book']['by_product'])}")
+
+
+def cmd_markets(args):
+    from dataset import BUILT_DIR, market
+
+    path = Path(args.out) if args.out else BUILT_DIR / f"markets_{args.count}_seed{args.seed}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        for seed in range(args.seed, args.seed + args.count):
+            handle.write(json.dumps(market.simulate(args.asof, seed, "random").wire()) + "\n")
+    print(f"{path}: {args.count} markets, one per line")
+
+
+def cmd_calibrate(args):
+    from dataset import calibrate
+
+    calibrate.write(calibrate.calibrate(args.end, refresh=args.refresh))
 
 
 def main(argv=None):
+    from dataset import CURRENCIES, REFERENCE_PATH, reference
+
     parser = argparse.ArgumentParser(prog="python -m dataset", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    # Calibrating must work without the file it writes.
+    asof = reference()["asof"] if REFERENCE_PATH.exists() else None
 
-    download = commands.add_parser("download", help="download raw data into dataset/data/raw")
-    download.add_argument("source", choices=("ddr", "wsr"))
-    download.add_argument("--start", type=_date)
-    download.add_argument("--end", type=_date)
-    download.add_argument("--refresh", action="store_true", help="download again what is already there")
-    download.set_defaults(run=cmd_download)
-
-    clean = commands.add_parser("clean", help="clean downloaded DDR reports into dataset/data/clean")
-    clean.add_argument("source", choices=("ddr",))
-    clean.add_argument("--start", type=_date, required=True)
-    clean.add_argument("--end", type=_date, required=True)
-    clean.add_argument("--refresh", action="store_true")
-    clean.set_defaults(run=cmd_clean)
-
-    build = commands.add_parser("build", help="build a run request into dataset/data/built/<name>")
-    build.add_argument("kind", choices=("ddr", "synthetic"))
-    build.add_argument("--asof", type=_date, required=True, help="the valuation date (the market's)")
+    build = commands.add_parser("build", help="a market and a book, as run requests")
+    build.add_argument("--trades", type=int, default=1000)
+    build.add_argument("--analytics", type=_names, default=("npv",),
+                       help="comma-separated: npv, exposure, sensitivities, market_risk, calibration")
+    build.add_argument("--state", choices=("base", "random"), default="base",
+                       help="the reference day's market, or another plausible one drawn from the seed")
+    build.add_argument("--asof", default=asof, help="a TARGET business day, YYYY-MM-DD (default %(default)s)")
     build.add_argument("--seed", type=int, default=0)
+    build.add_argument("--counterparties", type=int, default=1, help="one request is written for each")
+    build.add_argument("--max-age-years", type=float, default=10.0, help="0 for a book of new trades")
+    build.add_argument("--termination-rate", type=float, default=1.0,
+                       help="trades ending early: exp(-rate) survive a year (default %(default)s)")
+    build.add_argument("--currencies", type=_names, default=CURRENCIES)
+    build.add_argument("--products", type=_names, default=("OIS", "Fixed-Float", "Swaption"))
+    build.add_argument("--styles", type=_styles, default="european=0.7,bermudan=0.2,american=0.1",
+                       help="shares of the swaptions (default %(default)s)")
+    build.add_argument("--samples", type=int, default=1024, help="exposure paths")
     build.add_argument("--name", help="the output directory's name")
     build.add_argument("--out", help="write under this directory instead of dataset/data/built")
-    build.add_argument("--analytics", default="npv", help="comma-separated analytics of the request")
-    build.add_argument("--refresh", action="store_true")
-    group = build.add_argument_group("ddr")
-    group.add_argument("--days", type=int, default=1, help="trades from this many weekdays ending on --asof")
-    group.add_argument("--curve-days", type=int, default=1, help="par quotes from this many days ending on --asof")
-    group.add_argument("--currencies", help="comma-separated; default every currency the data gives a market for")
-    group.add_argument("--max-trades", type=int, help="a seeded sample of at most this many trades")
-    group.add_argument("--vols", choices=("default", "scaled"), default="default",
-                       help="the illustrative surface, or scaled to vols implied by swaption premiums")
-    group = build.add_argument_group("synthetic")
-    group.add_argument("--trades", type=int, default=1000)
-    group.add_argument("--mix", help="a Weekly Swaps Report page (.html) or mix (.json); default the built-in one")
-    group.add_argument("--market", help="a market.json to price on (e.g. a DDR build's); default synthetic")
-    group.add_argument("--other-currencies", default="CAD,CHF", help="where the report's 'Other' currencies go")
-    group.add_argument("--styles", default="european_swaption=0.7,bermudan_swaption=0.2,american_swaption=0.1")
     build.set_defaults(run=cmd_build)
 
+    markets = commands.add_parser("markets", help="many random market states, one JSON object per line")
+    markets.add_argument("--count", type=int, default=1000)
+    markets.add_argument("--asof", default=asof)
+    markets.add_argument("--seed", type=int, default=0, help="the first state's seed; the rest follow")
+    markets.add_argument("--out", help="the file to write")
+    markets.set_defaults(run=cmd_markets)
+
+    calibrate = commands.add_parser("calibrate", help="rebuild dataset/reference.json from public data")
+    calibrate.add_argument("--end", type=dt.date.fromisoformat, required=True, help="the reference day, YYYY-MM-DD")
+    calibrate.add_argument("--refresh", action="store_true", help="download again what is already there")
+    calibrate.set_defaults(run=cmd_calibrate)
+
     args = parser.parse_args(argv)
-    if args.command == "download" and args.source == "ddr" and not (args.start and args.end):
-        parser.error("download ddr needs --start and --end")
     args.run(args)
 
 

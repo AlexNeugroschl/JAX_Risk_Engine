@@ -1,28 +1,32 @@
 """
-Test datasets for the engine: download public data, clean it, and build run requests from it.
+Synthetic datasets for the engine: market data and a portfolio of swaps and swaptions, written as
+run requests (`POST /runs`, `engine.api.requests.RunRequestSchema`) with the configuration every
+requested analytic needs.
 
-Two kinds of dataset, both written as the HTTP API's run request (`POST /runs`,
-`engine.api.requests.RunRequestSchema`) and checked by it before they are written:
+  * `dataset.market`: today's market and its daily history, simulated from a seed;
+  * `dataset.trades`: a book built up over past years on that history;
+  * `dataset.request`: the run configuration, the checks, and the files written;
+  * `dataset.reference.json`: the statistics of real markets and trades both draw from, and
+    `dataset.calibrate`, which rebuilds it from public sources.
 
-  * **Swap data repository trades** (`dataset.ddr`): the real, anonymized trades published
-    under CFTC Part 43 by DTCC's Public Price Dissemination service, one file per day. Swaps
-    and European swaptions are converted to the engine's trades; today's curves are built from
-    the same day's par swaps (`dataset.curves`) and FX spots come from the ECB.
-  * **Synthetic portfolios** (`dataset.synthetic`): any number of swaps and European,
-    Bermudan and American swaptions, drawn with the product, currency and tenor mix of the
-    CFTC Weekly Swaps Report (`dataset.wsr`), reproducible from a seed.
-
-`python -m dataset --help` lists the commands. Data lives in `dataset/data/` (`DATA_DIR`),
-which is never committed: `raw/` holds the downloads as published, `clean/` the normalized
-tables, `built/` one directory per run request.
-
-`dataset` imports the engine; the engine never imports `dataset`
-(`tests/test_dataset.py::test_the_engine_never_imports_dataset`).
+`python -m dataset --help` lists the commands; `dataset/README.md` describes them. `dataset`
+imports the engine; the engine never imports `dataset` (`tests/test_dataset.py`).
 """
+import functools
+import json
 from pathlib import Path
 
-#: Where downloads, cleaned tables and built requests go (gitignored).
+#: The currencies generated: those with both enough reported trades and a free daily curve history.
+CURRENCIES = ("USD", "EUR", "GBP", "JPY")
+
+REFERENCE_PATH = Path(__file__).resolve().parent / "reference.json"
+#: Downloads and built requests (gitignored).
 DATA_DIR = Path(__file__).resolve().parent / "data"
 RAW_DIR = DATA_DIR / "raw"
-CLEAN_DIR = DATA_DIR / "clean"
 BUILT_DIR = DATA_DIR / "built"
+
+
+@functools.lru_cache(maxsize=1)
+def reference() -> dict:
+    """The committed statistics (`dataset/reference.json`)."""
+    return json.loads(REFERENCE_PATH.read_text(encoding="utf-8"))

@@ -1,115 +1,112 @@
 # Datasets
 
-Large test portfolios for the engine, written as the HTTP API's run request (`POST /runs`).
-There are two kinds:
+Synthetic market data and portfolios of swaps and swaptions for the engine, in USD, EUR, GBP and
+JPY. Each build is a complete run request: the market, the trades and the configuration every
+requested analytic needs, ready for `POST /runs`.
 
-| Kind | Trades | Market | Use it for |
-|---|---|---|---|
-| **DDR**: real trades from swap data repositories | The swaps and European swaptions disseminated publicly under CFTC Part 43 (DTCC). There are about 15,000 a day after cleaning. | Curves built from the same day's par swaps, FX spots from the ECB, and an illustrative swaption surface. | Realistic terms: odd dates, forward starts, many currencies, already-seasoned trades. |
-| **Synthetic** | Any number of swaps and European, Bermudan and American swaptions, drawn from a seed. The mix follows the CFTC Weekly Swaps Report. | Synthetic curves, or the market of a DDR build. | Scale, throughput and memory runs, and every product type. |
+Nothing here is a real trade or a real day's data. The *statistics* are real: curve shapes, how
+curves move, trade sizes and lengths, and product mix are measured on public data and committed in
+[reference.json](reference.json). Builds work offline and are reproducible from a seed.
 
 ```bash
-# Real trades: the five weekdays ending 2026-12-11, priced on 2026-12-11
-python -m dataset build ddr --asof 2026-12-11 --days 5
+# 1,000 trades on the reference market, to value today
+python -m dataset build --trades 1000
 
-# 100,000 synthetic trades on that day's real market
-python -m dataset build synthetic --trades 100000 --asof 2026-12-11 \
-    --market dataset/data/built/ddr_20261211/market.json
+# The same book for every analytic
+python -m dataset build --trades 1000 --analytics npv,exposure,sensitivities,market_risk,calibration
+
+# Another plausible market, and one request per counterparty
+python -m dataset build --trades 5000 --state random --seed 7 --counterparties 10
+
+# 1,000 plausible markets, one JSON object per line
+python -m dataset markets --count 1000
 ```
 
-Each build writes `dataset/data/built/<name>/`:
+A build writes `dataset/data/built/<name>/` (gitignored):
 
-- `request.json`: the body of `POST /runs`, or of `RunRequestSchema.model_validate(...)` in Python. By default it requests `npv` only; `--analytics npv,exposure` adds more. The `config` block (models, simulation and so on) is left at the engine's defaults, so add it for exposure or market risk.
-- `market.json`: the market alone, so a synthetic build can reuse it.
-- `manifest.json`: where everything came from, and every row left out or field filled in, with counts.
+- `request.json`: the request body. With several counterparties, one file each
+  (`request_cp001.json`, ...), because the engine values a request as one netting set.
+- `market.json`: the market alone.
+- `manifest.json`: the settings, and what the book holds.
 
-Before a request is written, every trade is checked the way the API checks it, and the whole
-request has to pass `RunRequestSchema.check()`. A trade the engine refuses is counted in the
-manifest, never written.
+To run one from Python:
 
-Building prices nothing. JAX runs on the CPU unless `JAX_PLATFORMS` says otherwise, so a build
-never touches a GPU another job is using.
+```python
+import json
+from engine.api.requests import RunRequestSchema
+from engine.run import run
 
-## Layout
-
-```
-dataset/
-  download.py    fetch DTCC reports, the Weekly Swaps Report and ECB FX rates into data/raw/
-  ddr.py         clean the repository reports into one row per priceable trade (data/clean/)
-  curves.py      par quotes -> zero curves, swaption surfaces, FX spots
-  wsr.py         the Weekly Swaps Report's product, currency and tenor mix
-  synthetic.py   synthetic markets and portfolios
-  portfolio.py   DDR trades, checks against the engine, writing a request
-  data/          gitignored: raw/, clean/, built/
+body = json.load(open("dataset/data/built/1000_base_seed0/request.json"))
+result = run(RunRequestSchema.model_validate(body).check())
 ```
 
-`dataset` imports the engine, but the engine never imports `dataset`
-(`tests/test_dataset.py`).
+## Build options
 
-## Sources
-
-| Source | What it holds | Command |
+| Option | Default | Meaning |
 |---|---|---|
-| [DTCC Public Price Dissemination](https://pddata.dtcc.com/ppd/cftc): CFTC cumulative slice reports, rates | Every publicly disseminated rates trade of a day: dates, notional, fixed rate, index, option terms and premium | `python -m dataset download ddr --start ... --end ...` |
-| [CFTC Weekly Swaps Report](https://www.cftc.gov/MarketReports/SwapsReports/index.htm), interest-rate table | Gross notional outstanding by product × currency and product × tenor. These are totals, with no individual trades | `python -m dataset download wsr` |
-| [ECB reference rates](https://data.ecb.europa.eu/) | Daily FX spots against the euro | Fetched by `build ddr` |
+| `--trades` | 1000 | Number of trades |
+| `--analytics` | `npv` | Any of `npv`, `exposure`, `sensitivities`, `market_risk`, `calibration` |
+| `--state` | `base` | `base`: the reference day's market. `random`: another plausible one, drawn from the seed |
+| `--asof` | the reference day | Any TARGET business day |
+| `--seed` | 0 | Same seed, same output |
+| `--counterparties` | 1 | Netting sets, of unequal size, each leaning to paying or receiving |
+| `--max-age-years` | 10 | Oldest trade; 0 gives new trades only |
+| `--termination-rate` | 1.0 | Trades ending early: `exp(-rate)` survive a year |
+| `--currencies`, `--products` | all | Subsets of USD, EUR, GBP, JPY and of `OIS`, `Fixed-Float`, `Swaption` |
+| `--styles` | `european=0.7,bermudan=0.2,american=0.1` | Shares of the swaptions |
+| `--samples` | 1024 | Exposure paths |
 
-A build downloads and cleans whatever it is missing. The data stays in `dataset/data/`, which is
-never committed. The sources are public, but their terms of use belong to their owners: read
-them before you publish a dataset.
+## How it works
 
-## What the repository data does not say
+**Market** ([market.py](market.py)). Each curve is a Svensson curve plus three principal
+components (level, slope, curvature). The components and the FX rates revert to their anchor, with
+the volatility, correlations, volatility clustering (GARCH) and fat tails (Student t) of eleven
+years of real daily curves. Every market is checked: forwards within bounds, and swaption variance
+rising with expiry.
 
-The reports are anonymized, and some trade terms are not published. Each gap is filled as
-follows and counted in the manifest:
+**History.** The same model is run backwards from today, so one consistent history supplies the
+rate each old swap was struck at, its past fixings, and the scenarios for market risk.
 
-| Not published | Filled with |
+**Book** ([trades.py](trades.py)). New trades arrive at a steady rate over past years, with real
+lengths, sizes and start lags, each struck on its own day's curve. The book is what is still alive:
+off-market, with the fixings its current coupons need.
+
+**Request** ([request.py](request.py)). Only the configuration the requested analytics read (the
+engine refuses the rest), checked by the engine's own validation.
+
+## What is real and what is assumed
+
+| Input | Source |
 |---|---|
-| Direction: payer or receiver, bought or sold | A seeded coin flip |
-| Notional above the dissemination cap (`"250,000,000+"`) | The cap |
-| Counterparties and netting sets | None: a request is one netting set |
-| Exercise schedule of a cancellable swap | Not filled: the trade is left out |
-| Past fixings of a seasoned swap's current coupon | Today's short rate of the index curve |
-| Lifecycle events (amendments, novations, compressions) | Not applied: new trades only. A trade that a later error cancellation or termination in the same files names is left out |
+| Today's curves, EURIBOR basis | Median rates of new swaps reported to DTCC on the reference day |
+| Trade length, size, start lag; swaption expiry, underlying, strike | One month of new trades reported to DTCC |
+| Product and currency mix | CFTC Weekly Swaps Report, notional converted to trade counts |
+| How curves move | US Treasury, ECB, Bank of England (OIS) and Japan's Ministry of Finance |
+| FX spots and moves | ECB reference rates |
+| Swaption volatility, USD and EUR | Average of the ATM grids in ORE's example markets, 2022 to 2025 |
+| Swaption volatility, GBP and JPY | **Derived:** the USD grid scaled by how much each currency's rates have moved |
+| European/Bermudan/American split, direction, long/short, settlement, mean reversion (3%) | **Assumed:** not published |
 
-The engine's trade model also differs from market conventions:
-- Every accrual is ACT/365. The engine refuses ACT/360 and 30/360, which most swaps use.
-- A compounded overnight leg is booked on the 12-month generic index.
-- Floating spreads are 0.
+## Limits
 
-Trades traded at market therefore price a little away from zero: a median of about 0.7% of
-notional on 2026-12-11. That is fine for load and correctness testing. It is not a
-reconciliation.
+- **No volatility smile.** The engine reads one at-the-money volatility whatever the strike, so
+  there is nowhere to put a strike dimension.
+- **Conventions are the engine's.** Accrual is ACT/365, and compounded overnight swaps are booked
+  on a 12-month index.
+- **Curve moves outside GBP are government-bond moves**; no free daily swap-curve history exists.
+- **The index basis is constant in time**, so market risk has no basis risk.
+- **The book's remaining lives are close to the market's, not equal.** With the default termination
+  rate, 25% of overnight-swap notional has under three months left, against 34% in the CFTC report.
+- **The history reverts to the reference day's curve**, so it does not replay the low rates of
+  2016 to 2021. Random states cover a wider range.
+- Swaps and swaptions only.
 
-## Curves and volatilities
+## Refreshing the statistics
 
-- **Discount curve**: the median fixed rate of each currency's spot-starting overnight index
-  swaps at each standard tenor, bootstrapped as annual periods. A currency without overnight
-  quotes is discounted on its most-quoted Ibor curve.
-- **Index curves** (`<CCY>-SIMINDEX-<n>M`): fixed-float swaps of that reset tenor,
-  bootstrapped over the discount curve. A tenor with no quotes reads the discount curve. The
-  manifest says which curves are copies.
-- **Swaption volatilities**: no public source publishes them, so the default is an
-  illustrative ATM normal surface. `--vols scaled` scales it to the volatilities implied by the
-  day's swaption premiums. Treat those with care: the reports cannot tell an ATM straddle from a
-  single option, and on 2026-12-11 the implied USD level came out at about twice a plausible
-  one.
+```bash
+python -m dataset calibrate --end 2026-12-11
+```
 
-## Synthetic mix
-
-Each trade draws three things from the Weekly Swaps Report (by default the 2026-11-20 report
-built into `wsr.DEFAULT_MIX`, or `--mix` with a downloaded page):
-- a product, weighted by notional outstanding
-- a currency, from that product's row
-- a tenor bucket, from that product's row
-
-The report's products map to the engine's like this:
-- **OIS** becomes a swap on the 12-month index.
-- **Fixed-Float** becomes a swap on the currency's usual Ibor tenor.
-- **Swaption** splits 70/20/10 into European, Bermudan and American (`--styles`). Its tenor
-  bucket is read as the option's expiry, capped at 10 years.
-- **Basis** and **OTHER** are left out.
-- The report's "Other" currencies are spread over `--other-currencies` (CAD and CHF by default).
-
-Strikes are the forward par rate plus 25bp noise, and notionals are log-normal around 25
-million. See the `dataset.synthetic` docstring for every parameter.
+This downloads the public data into `dataset/data/raw/` and rewrites `reference.json`; see
+[calibrate.py](calibrate.py). Only aggregates are kept. The sources' terms of use are their owners':
+read them before publishing anything built from the raw files.

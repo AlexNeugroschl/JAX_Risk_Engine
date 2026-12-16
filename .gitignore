@@ -25,10 +25,13 @@ __pycache__/
 !compliance/precision-acceptance.json
 !engine/precision/evidence.json
 
+# The measured statistics the dataset generator draws from (`python -m dataset calibrate`).
+!dataset/reference.json
+
 # JAX's persistent XLA compilation cache (tests/conftest.py).
 .jax_cache/
 
-# Datasets (dataset/): downloads, cleaned tables and built run requests. Never committed: the
+# Datasets (dataset/): downloads and built run requests. Never committed: the
 # sources' terms of use are their owners', and every file can be rebuilt with `python -m dataset`.
 /dataset/data/
 

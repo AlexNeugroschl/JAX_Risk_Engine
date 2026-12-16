@@ -166,10 +166,10 @@ engine/
   precision/          precision policies and low-precision storage
   run/                the run request: the single entry point for every analytic
   api/                the HTTP server and engine worker
-dataset/              large test portfolios: public swap repository trades and synthetic ones
+dataset/              synthetic market data and portfolios, as complete run requests
 ```
 
-See [dataset/README.md](dataset/README.md) to build a run request from real or synthetic trades.
+See [dataset/README.md](dataset/README.md) to generate a market and a portfolio for any analytic.
 
 ## Documentation
 
