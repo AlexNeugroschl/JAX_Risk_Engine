@@ -199,9 +199,10 @@ The `tpu` extra selects JAX 0.10.2 and libtpu 0.0.42, matching the installed JAX
 declared TPU dependency. Install on a Linux TPU VM with
 `python -m pip install -c constraints.txt -e ".[api,dev,tpu]"`, then run
 `python -m pytest tests/test_environment.py -q`. The libtpu pin is an installation
-candidate, **not a numerically qualified TPU runtime**. Validate FP64 fixed stages,
-ORE parity and the CPU golden comparison on the actual VM before any speed claims;
-native FP8 remains gated by target qualification (I-121).
+candidate, **not a numerically qualified TPU runtime**. The engine refuses float64 on a TPU, so a run
+there uses `Precision(profile="float32")`, with pricing's matrix products in any format the TPU takes
+(float32, bfloat16, three-pass bfloat16, FP8). Check its figures against ORE and the engine's float64 run on a CPU
+before any speed claim: `python -m benchmarks.comparison` does both (I-121).
 
 See the [libtpu package](https://pypi.org/project/libtpu/0.0.42/) and the
 [qualification tools](../../benchmarks/README.md). No TPU VM is provisioned by installing the extra.
@@ -551,10 +552,10 @@ automatic differentiation ([Greeks](../risk/greeks.md)).
 
 Every calibration and exercise boundary is solved by a root solver you can choose (`solver`,
 decision A-21): `"Newton"`, the default, a safeguarded Newton method, or `"Bisection"`, the
-reference, which reproduces the engine's numbers from before the choice existed. Both reach
-the same root, to float64 rounding (ORE's own solvers stop earlier); Newton takes a handful of
-steps where bisection takes 60 to 100, which is what a GPU's run time is made of. The setting is
-on each configuration that solves a root:
+reference. Both reach the same root, to the rounding of the run's format (ORE's own solvers stop
+earlier). Newton stops when it has converged, usually after a handful of steps, where bisection
+always takes 100; on a CPU a calibration is about 20 times faster with it. The setting is on each
+configuration that solves a root:
 
 ```python
 from engine.run import LgmSwaptionEngineConfig

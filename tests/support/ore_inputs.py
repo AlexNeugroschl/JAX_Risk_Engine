@@ -14,8 +14,9 @@ and of the shared portfolio (tests/support/portfolio.py).
 What is built:
   * Trades: the engine's own trades, each leg's schedule passed as explicit `<Dates>` from the
     engine's booked `ORE` instrument (`trade_xml`), so ORE prices exactly the engine's
-    coupons. The index is a convention-defined `USD-SIMINDEX-<N>M` with `build_vanilla_swap`'s
-    `SimIndex` terms (2 settlement days, TARGET, MF, no EOM, ACT/365).
+    coupons. The index is a convention-defined `USD-SIMINDEX-<tenor>` with `build_vanilla_swap`'s
+    `SimIndex` terms (2 settlement days, TARGET, MF, no EOM, ACT/365), its tenor spelled as ORE
+    spells it (`index_name`).
   * Curves: date-quoted continuous ACT/365 zero rates, linear in the zero rate, as the engine's
     `ZeroCurve`; pillars must be whole ACT/365 days from the as-of date (checked) and start at
     t=0. ORE's zero-curve build re-reads the t=0 rate as the rate at `t = 1e-4`
@@ -56,7 +57,7 @@ from engine.instruments.swap import SwapConfig, underlying_swap as swap_underlyi
 from engine.instruments.treasury import BondConfig
 from engine.calibration.lgm import SwapIndexConventions
 from engine.market_data.day_counts import resolve_accrual_day_count
-from engine.market_data.market import Market, SwaptionVolSurface
+from engine.market_data.market import Market, SwaptionVolSurface, index_name as market_index_name
 from engine.models.lgm import Sigma
 from engine.pricing.config import PricingConfig
 
@@ -109,7 +110,9 @@ def iso(d: ORE.Date) -> str:
 
 
 def index_name(index_tenor_months: int) -> str:
-    return f"{CCY}-SIMINDEX-{index_tenor_months}M"
+    """ORE's name of the engine's index (`engine.market_data.market.index_name`). ORE files a
+    convention under its index's own name, whose tenor is a normalized period: 12 months is `1Y`."""
+    return f"{CCY}-SIMINDEX-{ORE.Period(index_tenor_months, ORE.Months).normalized()}"
 
 
 def curve_dates(asof: ORE.Date, times: Sequence[float]) -> list:
@@ -713,9 +716,11 @@ def report_columns(app, name: str) -> dict:
 @dataclass(frozen=True)
 class PortfolioInputs:
     """One currency's market and a portfolio as one ORE run's inputs (`portfolio_inputs`):
-    `parameters` holds every input but the analytic's own, which the caller adds before `run`."""
+    `parameters` holds every input but the analytic's own, which the caller adds before `run`.
+    `index` is ORE's name of the run's Ibor index, `market_index` the engine's."""
     asof: ORE.Date
     index: str
+    market_index: str
     curves: OreCurves
     vols: SwaptionVolSurface
     engines: str
@@ -735,12 +740,13 @@ def _option_engines(trades, pricing: PricingConfig):
 
 
 def portfolio_inputs(market: Market, trades: Sequence, pricing: PricingConfig, oracle: str,
-                     index: Optional[str] = None, swap_index: Optional[SwapIndexConventions] = None
+                     index_tenor_months: Optional[int] = None, swap_index: Optional[SwapIndexConventions] = None
                      ) -> PortfolioInputs:
     """`trades` on `market` priced by `pricing`'s engines, as ORE's inputs. What these inputs
     cannot express is refused by name (`NotImplementedError`, naming `oracle`): another
-    currency than `CCY`; other than one Ibor index (`index`, else the trades' one, else the 6M
-    index) on the discount curve's pillars; the `Jamshidian` European engine (ORE has no
+    currency than `CCY`; other than one Ibor index (of `index_tenor_months`, else the trades' one,
+    else 6M) on the discount curve's pillars (the market's other index curves are left out: nothing
+    in the run reads them); the `Jamshidian` European engine (ORE has no
     builder for it); and swap-index conventions that differ between the calibrated option
     engines, or from `swap_index` (the simulation model's, which ORE calibrates on the same swap
     index), or whose Ibor index is not the market's (ORE's calibration helpers are built on one
@@ -751,13 +757,15 @@ def portfolio_inputs(market: Market, trades: Sequence, pricing: PricingConfig, o
     if set(market.currencies) != {CCY}:
         raise NotImplementedError(f"{oracle}'s market is {CCY} alone (a second currency is F-04)")
     data = market.currency(CCY)
-    if index is None:
+    if index_tenor_months is None:
         tenors = {t.index_tenor_months for t in trades if not isinstance(t, BondConfig)}
         if len(tenors) > 1:
             raise NotImplementedError(f"{oracle} prices trades on one Ibor index; got tenors {sorted(tenors)}")
-        index = index_name(tenors.pop() if tenors else 6)
-    if set(data.index_curves) != {index} or list(data.index_curves[index].times) != list(data.discount_curve.times):
-        raise NotImplementedError(f"{oracle}'s market is {CCY}'s discount curve and {index}'s, on one set of "
+        index_tenor_months = tenors.pop() if tenors else 6
+    index, market_index = index_name(index_tenor_months), market_index_name(CCY, index_tenor_months)
+    forwarding = market.index_curve(CCY, market_index)
+    if list(forwarding.times) != list(data.discount_curve.times):
+        raise NotImplementedError(f"{oracle}'s market is {CCY}'s discount curve and {market_index}'s, on one set of "
                                   f"pillars")
     calibrated = [e for e in _option_engines(trades, pricing) if e.calibrates]
     conventions = {e.swap_index for e in calibrated} | ({swap_index} if swap_index is not None else set())
@@ -765,15 +773,15 @@ def portfolio_inputs(market: Market, trades: Sequence, pricing: PricingConfig, o
         raise NotImplementedError(f"{oracle} builds every calibration on one swap index; got {conventions}")
     if conventions:
         swap_index = conventions.pop()
-        if index_name(swap_index.index_tenor_months) != index:
-            raise NotImplementedError(f"{oracle}'s swap index is on the market's index {index}; got {swap_index}")
+        if swap_index.index_tenor_months != index_tenor_months:
+            raise NotImplementedError(f"{oracle}'s swap index is on the trades' index {market_index}; got {swap_index}")
     else:
         swap_index = SwapIndexConventions()  # no helper reads it
-    curves = OreCurves(data.discount_curve.times, data.discount_curve.rates, data.index_curves[index].rates)
+    curves = OreCurves(data.discount_curve.times, data.discount_curve.rates, forwarding.rates)
     vols = data.swaption_vols
     engine_xml = pricingengine_xml(OreLgmEngine.of(pricing.bermudan), OreLgmEngine.of(pricing.american))
     parameters = inputs(market.asof, index, curves, vols, engine_xml, portfolio_xml(trade_xml(t) for t in trades),
                         swap_index)
     fixings = [line for t in trades for line in fixing_lines(index, getattr(t, "fixings", None))]
-    return PortfolioInputs(market.asof, index, curves, vols, engine_xml, swap_index, parameters,
+    return PortfolioInputs(market.asof, index, market_index, curves, vols, engine_xml, swap_index, parameters,
                            market_lines(market.asof, curves, vols), fixings)

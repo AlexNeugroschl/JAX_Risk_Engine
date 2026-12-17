@@ -83,7 +83,13 @@ representation, and BF16 padding where applicable. It does **not** enable the
 new FP16 subnormal correction. Use `dataclasses.replace` on its `ProductOptions`
 to add that correction explicitly. HTTP callers supply the corresponding fields.
 
-Historical numerical campaigns select this profile explicitly. To reproduce their
+`ProductOptions.single(name)` is the same profile without its residual term: one pass per product,
+with only what the format needs to be computed as itself. The device comparison
+(`python -m benchmarks.comparison`) uses it for every format. A product with **no** options in FP16
+or FP8 overflows on an ordinary trade, since a notional is far above their largest values (65,504;
+448 for E4M3 and 57,344 for E5M2), and the figure is then infinite or NaN.
+
+Historical numerical campaigns select the compensated profile explicitly. To reproduce their
 synthetic product checks use `python -m tests.support.precision_devices --platform gpu --profile compensated`; omit that profile to study basic products. The
 boundary diagnostic also accepts `--profile basic|compensated` and records its
 options. Its `--algorithm full-fp8` remains a separate staged diagnostic against

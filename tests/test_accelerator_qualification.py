@@ -161,5 +161,5 @@ raise SystemExit(p.main(["--platform", "cpu", "--formats", "float8_e4m3fn_1x", "
     assert result["profile"] == "compensated"
     assert "--xla_gpu_enable_triton_gemm=true" in result["environment"]["flags"]["XLA_FLAGS"].split()
     assert {r["timing"]["case"] for r in result["engine_workloads"]} == {
-        "pricing:compute:float8_e4m3fn_1x", "pricing:compute:bfloat16_3x"}
+        "float8_e4m3fn_1x", "bfloat16_3x"}
     assert all(r["timing"]["warm_compiles"] == 0 for r in result["engine_workloads"])

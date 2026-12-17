@@ -18,8 +18,10 @@ module adds:
     the engine's `ZeroCurve` itself (linear in the zero rate between pillars, and the one-day
     tenor on the first segment's line, so a curve sloped there reaches ORE unchanged); ORE's
     curve is flat in the first day, where no flow of a trade valued today lies. Beyond the last
-    pillar the two extrapolate differently (ORE flat zero, the engine flat forward): the
-    histories' curves reach beyond every flow.
+    pillar the two differ: the engine continues every curve at its last instantaneous forward, as
+    QuantLib does today's; ORE's simulation market at the last zero rate (`FlatZero`) or at the
+    last segment's average forward (`FlatFwd`), neither its own rule for today. So the curves must
+    reach past every trade's last payment, or the trade is refused.
   * **The scenarios** (`setScenarioReader`, a scenario file): on each history date each
     simulated curve's discount factors at the tenors, `exp(-z t)` with `z` the date's zero rate
     at the tenor's time, linear in the zero rate between the engine's pillars. ORE's return of a
@@ -116,7 +118,7 @@ def ore_market_risk_run(market: Market, trades: Sequence, history, dates: Sequen
         if CALENDAR.advance(previous, ORE.Period(1, ORE.Days)) != date:
             raise ValueError(f"the history's dates must be consecutive TARGET business days; {iso(previous)} is "
                              f"followed by {iso(date)}")
-    by_run = [_run(market, trades, levels, dates, horizon_days, tail_probabilities, pricing, trade_pnl)
+    by_run = [_run(market, factors, trades, levels, dates, horizon_days, tail_probabilities, pricing, trade_pnl)
               for trade_pnl in (True, False)]
     trade_run, portfolio_run = by_run
     pnl_rows = _rows(trade_run["historical_PnL"])
@@ -148,7 +150,8 @@ def ore_trade_pnl_with_log(market: Market, trade, history, dates: Sequence[ORE.D
     ORE's debug level, which writes every LGM calibration's helpers
     (tests/support/ore_calibration_replay.py)."""
     levels = np.asarray(history, dtype=np.float64)
-    reports = _run(market, [trade], levels, dates, horizon_days, [0.01], pricing, True, log_mask=DEBUG_LOG_MASK)
+    reports = _run(market, RateRiskFactors.from_market(market), [trade], levels, dates, horizon_days, [0.01],
+                   pricing, True, log_mask=DEBUG_LOG_MASK)
     rows = _rows(reports["historical_PnL"])
     return np.asarray([value for _, _, name, value in rows if name == trade.trade_id]), log_lines()
 
@@ -169,23 +172,31 @@ def _rows(report) -> list:
                 report["RiskType"]) if (risk_class, risk_type) == ("All", "All")]
 
 
-def _run(market: Market, trades, levels: np.ndarray, dates, horizon_days: int, tail_probabilities, pricing,
-         trade_pnl: bool, *, include_npv: bool = False, log_mask: int = LOG_MASK) -> dict:
+def _run(market: Market, factors: RateRiskFactors, trades, levels: np.ndarray, dates, horizon_days: int,
+         tail_probabilities, pricing, trade_pnl: bool, *, include_npv: bool = False, log_mask: int = LOG_MASK,
+         threads: int = 1) -> dict:
+    """ORE's reports for the history `levels` of `factors`, the trades split over `threads` of ORE's
+    own (`nThreads`; the same numbers). A factor curve no trade reads is left
+    out, as `portfolio_inputs` leaves it out of the market; one the trades read must be a factor."""
     run = portfolio_inputs(market, trades, pricing, "the market-risk oracle")
-    factors = RateRiskFactors.from_market(market)
     keys = {f"discount:{CCY}": (f"DiscountCurve/{CCY}", f"IndexCurve/{DISCOUNT_INDEX}"),
-            f"index:{run.index}": (f"IndexCurve/{run.index}",)}
+            f"index:{run.market_index}": (f"IndexCurve/{run.index}",)}
+    curves = {name: factors.slice_of(factors.index_of(name)) for name in keys}
     pillars = np.asarray(run.curves.times, dtype=np.float64)
-    curve_dates(market.asof, pillars)  # whole days from the as-of date, starting at 0
+    last = curve_dates(market.asof, pillars)[-1]  # refuses a pillar that is not a whole number of days
+    late = [t.trade_id for t in trades if CALENDAR.adjust(t.maturity_date) > last]
+    if late:
+        raise NotImplementedError(f"the market-risk oracle prices within the curves' pillars, to {iso(last)}: past them "
+                                  f"ORE's simulation market and today's differ; trades {late} end later")
     key_days = [1] + [round(t * 365) for t in pillars[1:]]
     key_times = np.asarray(key_days, dtype=np.float64) / 365.0
-    header = ["Date", "Scenario", "Numeraire"] + [f"{key}/{k}" for name in factors.names for key in keys[name]
+    header = ["Date", "Scenario", "Numeraire"] + [f"{key}/{k}" for name in curves for key in keys[name]
                                                   for k in range(len(key_days))]
     lines = [",".join(header)]
     for date, row in zip(dates, levels):
         cells = [iso(date), "1", "1"]
-        for i, name in enumerate(factors.names):
-            zero = np.interp(key_times, pillars, row[factors.slice_of(i)])
+        for name, pillar_rates in curves.items():
+            zero = np.interp(key_times, pillars, row[pillar_rates])
             cells += [repr(float(v)) for _ in keys[name] for v in np.exp(-zero * key_times)]
         lines.append(",".join(cells))
     parameters = run.parameters
@@ -199,6 +210,7 @@ def _run(market: Market, trades, levels: np.ndarray, dates, horizon_days: int, t
     parameters.setVarQuantiles(",".join(repr(float(p)) for p in tail_probabilities))
     parameters.setIncludeExpectedShortfall(True)
     parameters.setTradePnl(trade_pnl)
+    parameters.setThreads(threads)
     parameters.insertAnalytic("HISTSIM_VAR")
     if include_npv:
         parameters.insertAnalytic("NPV")

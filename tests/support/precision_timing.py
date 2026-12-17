@@ -117,9 +117,11 @@ class EqualAccuracy:
 # One case's process
 # ---------------------------------------------------------------------------
 def _child(campaign: str, label: str, paths: int, seeds: Sequence[int], budget_divisor: Optional[int],
-           snapshot_directory: Optional[str] = None, cpu_inputs: bool = False) -> dict:
+           snapshot_directory: Optional[str] = None, cpu_inputs: bool = False,
+           batch_size: Optional[int] = None) -> dict:
     """Run one case at one path count over `seeds` in this process and return its `CaseTiming`
-    as JSON-ready data."""
+    as JSON-ready data. `batch_size`: the scenarios a market-risk campaign revalues at once
+    (default: the campaign's)."""
     os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "false"
     import jax
     import numpy as np
@@ -130,6 +132,8 @@ def _child(campaign: str, label: str, paths: int, seeds: Sequence[int], budget_d
     from tests.support.precision_campaigns import timing_campaign
 
     campaign = timing_campaign(campaign)
+    if batch_size is not None:
+        campaign = dataclasses.replace(campaign, batch_size=batch_size)
     precision = Precision() if label in (FLOAT64, "float64:reference") else next(c.precision for c in campaign.cases if c.label == label)
     budget = lgm_grid.induction_memory_budget()
     if budget_divisor:
@@ -227,8 +231,7 @@ def workload_settings(campaign):
     if campaign.kind == "market_risk":
         from engine.risk.market import MarketRiskRequest
         fields = {f.name: f for f in dataclasses.fields(MarketRiskRequest)}
-        settings["request_defaults"] = {name: json_settings(fields[name].default)
-                                        for name in ("batch_size", "base_currency")}
+        settings["request_defaults"] = {"base_currency": json_settings(fields["base_currency"].default)}
     return settings
 
 
@@ -391,8 +394,6 @@ def equal_accuracy(timings: Sequence[CaseTiming], fixed: float,
                     continue
                 measured = [(t.paths, errors[(case, t.paths, figure)]) for t in runs]
                 paths = reached_at(measured, target)
-                if resolved is False:
-                    paths = None
                 seconds = None
                 if paths is not None:
                     seconds = _log_interpolate(paths, [t.paths for t in runs], [t.warm for t in runs])

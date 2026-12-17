@@ -6,9 +6,8 @@ The engine refuses a request that lacks a section an analytic needs, and one tha
 section no requested analytic reads (`engine.run.run_request`), so `run_config` writes exactly
 what the analytics asked for read:
 
-  * every analytic of a book with Bermudans or Americans: `REVERSION` and `SOLVER` for the model
-    each is priced on. At the engine's default reversion of zero, some plausible markets have no
-    volatility that fits the option's swaptions, and the engine refuses the run;
+  * every analytic of a book with Bermudans or Americans: the model each is priced on, its
+    `REVERSION` and the swap index its swaptions are built on (`_option_engine`);
   * `npv`, `sensitivities`: nothing else;
   * `exposure`: a calibrated rate model per currency, FX volatilities and correlations (measured:
     `reference()["dynamics"]`), and the simulation dates and paths;
@@ -42,9 +41,6 @@ BASE_CURRENCY = "USD"
 #: Mean reversion of every rate model, in the simulation and in pricing Bermudans and Americans: an
 #: assumption, as the engine fits no quote with it.
 REVERSION = 0.03
-#: The root solver of every calibration. The engine's default, Newton, takes too few steps for some
-#: options on thirty-year swaps and refuses the run (I-131); bisection fits them all.
-SOLVER = "Bisection"
 #: The models' calibration basket: swaptions on swaps that all end in ten years.
 CALIBRATION_EXPIRIES = ("1Y", "2Y", "3Y", "5Y", "7Y")
 CALIBRATION_TERMS = ("9Y", "8Y", "7Y", "5Y", "3Y")
@@ -68,9 +64,18 @@ def rate_models(currencies: Sequence[str]) -> dict:
     """An LGM per currency, calibrated to the market's swaptions on the index its options use."""
     index = reference()["swaptions"]["index_months"]
     return {c: {"model": "LGM", "reversion": REVERSION, "calibration_expiries": list(CALIBRATION_EXPIRIES),
-                "calibration_terms": list(CALIBRATION_TERMS), "swap_index": {"index_tenor_months": index[c]},
-                "solver": SOLVER}
+                "calibration_terms": list(CALIBRATION_TERMS), "swap_index": {"index_tenor_months": index[c]}}
             for c in currencies}
+
+
+def _option_engine(options: Sequence[dict]) -> dict:
+    """The LGM engine of the book's Bermudans, or of its Americans. Their calibration swaptions are
+    built on the options' own index, as a currency's are in ORE. The engine takes one swap index for
+    every currency (I-132), so a book whose options are on several indices keeps its default."""
+    engine, indices = {"reversion": REVERSION}, {t["index_tenor_months"] for t in options}
+    if len(indices) == 1:
+        engine["swap_index"] = {"index_tenor_months": indices.pop()}
+    return engine
 
 
 def _simulation_models(currencies: Sequence[str]) -> dict:
@@ -112,9 +117,9 @@ def run_config(analytics: Sequence[str], market: SyntheticMarket, trades: Sequen
         raise ValueError(f"analytics must be some of {list(ANALYTICS)}; got {list(analytics)}")
     currencies = sorted({BASE_CURRENCY} | {t["currency"] for t in trades})
     config = {}
-    styles = {t["trade_type"].split("_")[0] for t in trades} & {"bermudan", "american"}
-    if styles and set(analytics) != {"calibration"}:
-        config["pricing"] = {style: {"reversion": REVERSION, "solver": SOLVER} for style in sorted(styles)}
+    options = {style: [t for t in trades if t["trade_type"] == f"{style}_swaption"] for style in ("american", "bermudan")}
+    if any(options.values()) and set(analytics) != {"calibration"}:
+        config["pricing"] = {style: _option_engine(held) for style, held in options.items() if held}
     if "exposure" in analytics:
         config["models"] = _simulation_models(currencies)
         config["simulation"] = {"dates": simulation_dates(market.asof, trades), "samples": samples,

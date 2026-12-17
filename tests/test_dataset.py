@@ -226,6 +226,42 @@ def test_every_analytic_gets_the_configuration_it_needs(analytics, tmp_path):
     request.RunRequestSchema.model_validate(body).check()
 
 
+def test_an_option_calibrates_on_its_own_index():
+    """One swap index per pricing engine: the options' own where they share it."""
+    (usd,), today = _book(8, products=("Swaption",), currencies=("USD",), styles={"american_swaption": 1.0})
+    (mixed,), _ = _book(40, products=("Swaption",), currencies=("USD", "EUR"), styles={"american_swaption": 1.0})
+    assert request.run_config(("npv",), today, usd)["pricing"] == {
+        "american": {"reversion": request.REVERSION, "swap_index": {"index_tenor_months": 12}}}
+    assert request.run_config(("npv",), today, mixed)["pricing"] == {"american": {"reversion": request.REVERSION}}
+
+
+@pytest.mark.slow
+def test_ore_prices_a_generated_book_as_the_engine_does():
+    """A generated USD book runs through ORE's historical VaR as written: an old swap with its
+    fixing, and an option of each style on the 12M index, on curves whose pillars are dates. One
+    setting is the test's: ORE's optimizer stops short of 1e-4 on some far out-of-the-money
+    swaptions and fails the run, where the engine's fit is exact."""
+    from benchmarks.api_worker import ore_result
+    from engine.run import run
+
+    (book,), today = _book(0, mix={"swap": 2, **dict.fromkeys(trades.STYLES, 2)}, currencies=("USD",))
+    assert any(t.get("fixings") for t in book)
+    body = request.build_request(today, book, ("market_risk",))
+    scenarios = body["config"]["market_risk"]["scenarios"]
+    for field in ("history", "dates"):
+        scenarios[field] = scenarios[field][-(40 + request.RISK_HORIZON_DAYS):]
+    body["config"]["market_risk"]["quantiles"] = [0.9]
+    for engine in body["config"]["pricing"].values():
+        engine["bootstrap_tolerance"] = 1e-3
+    schema = request.RunRequestSchema.model_validate(body)
+    ours, theirs = run(schema.check()).market_risk, ore_result(schema).market_risk
+    notional = np.array([t["notional"] for t in book])
+    np.testing.assert_allclose(np.asarray(ours.base_npv_per_trade) / notional,
+                               np.asarray(theirs.base_npv_per_trade) / notional, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(np.asarray(ours.pnl) / notional, theirs.pnl / notional, rtol=0, atol=1e-9)
+    assert ours.risk["VaR_90"] == pytest.approx(theirs.risk["VaR_90"], rel=1e-8)
+
+
 def test_the_rate_and_fx_correlations_are_a_correlation_matrix():
     models = request._simulation_models(CURRENCIES)
     names = [f"IR:{c}" for c in CURRENCIES] + [f"FX:{c}USD" for c in CURRENCIES if c != "USD"]
@@ -269,7 +305,7 @@ def test_new_swaps_are_worth_nothing_and_every_option_prices():
 
     (book,), today = _book(60, products=("OIS", "Fixed-Float"), max_age_years=0.0)
     assert np.abs(values(request.build_request(today, book))).max() < 5e-4
-    for seed in (2, 8, 63):                     # the engine's default reversion or solver fails on these
+    for seed in (2, 8, 63):                     # low rates: these needed another solver until I-131
         (book,), today = _book(25, seed, "random", products=("Swaption",), max_age_years=2.0,
                                styles=dict(zip(trades.STYLES, (1, 3, 3))))
         value = values(request.build_request(today, book))

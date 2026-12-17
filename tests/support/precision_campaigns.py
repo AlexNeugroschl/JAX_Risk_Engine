@@ -63,11 +63,14 @@ table's key, I-114): rows validate a run only under the settings they were measu
 """
 import argparse
 import dataclasses
+import gzip
 import sys
 from pathlib import Path
 
+import numpy as np
 import ORE
 
+from engine.api.requests import RunRequestSchema
 from engine.instruments.swap import SwapConfig
 from engine.market_simulation.config import CamConfig, LgmConfig
 from engine.pricing.config import LgmSwaptionEngineConfig, PricingConfig
@@ -77,7 +80,9 @@ from tests.support.precision_harness import (
     COMPUTE, SCALED, Case, MarketRiskCampaign, Measurements, PortfolioCampaign, compute_cases, measure, storage_cases,
     summary, throughout_case,
 )
-from engine.precision import Precision, StagePrecision, ProductOptions
+from engine.precision import Precision, ProductOptions, StagePrecision
+from engine.risk.market import covariance_from_history
+from engine.risk.market.factors import curve_name
 
 #: Where the measurements of record are kept.
 RECORD = Path(__file__).resolve().parents[2] / "compliance" / "precision-measurements"
@@ -95,6 +100,15 @@ PAIRED = 0.125
 #: The markets, as every row measured on them names them (the evidence table's, I-55).
 SHARED_MARKET = "USD, the shared portfolio's 3% -> 5% curves (tests/support/portfolio.py)"
 MARKET_RISK_MARKET = "USD, the market-risk tests' sloped two-curve market (tests/market_risk_support.py)"
+
+
+#: The book of the `american_swaptions` workload: a run request as the dataset generator wrote it,
+#: kept so that every machine and every later version prices the same trades (benchmarks/README.md
+#: has the command).
+AMERICAN_BOOK = Path(__file__).resolve().parents[2] / "benchmarks" / "data" / "american_swaptions.json.gz"
+#: Its calibration tolerance. The engine fits every basket to rounding; ORE's optimizer stops up to a
+#: few 1e-4 short on a nearly worthless helper, and at 1e-4 refuses the whole run.
+AMERICAN_TOLERANCE = 1e-3
 
 
 def _shared(*names):
@@ -206,24 +220,53 @@ def market_risk_calibrated() -> MarketRiskCampaign:
                                 roundings=("stochastic",))))
 
 
-def comparison(single=False) -> MarketRiskCampaign:
-    """Bounded F-07 comparison on the existing fixed-LGM market-risk workload.
+def comparison_cases():
+    """A case per compute format, named for it, for a comparison of devices: pricing's matrix
+    products in the format, in one pass (`ProductOptions.single`), and everything else of the run in float32. No
+    setting names float64, so every case is the same arithmetic on a CPU, a GPU and a TPU; the
+    float64 reference is ORE's and the engine's own on a CPU. A device without units for a format
+    emulates it, and the report says so."""
+    return tuple(Case(name, Precision.research(profile="float32", pricing=StagePrecision(
+        "float32", name, "float32", product=ProductOptions.single(name)))) for name in COMPUTE)
 
-    Keep FP64 simulation inputs, varying pricing compute/storage together; the market-risk
-    simulation has no matrix product. Calibrated-scenario research remains a separate campaign.
-    """
+
+def comparison(single=False) -> MarketRiskCampaign:
+    """The small comparison workloads: the `market_risk` campaign's trades on a fixed LGM and a
+    coarse grid, in `comparison_cases`' formats."""
     base = market_risk()
-    formats = ("float32", "float16", "bfloat16", "float8_e4m3fn", "float8_e5m2")
     return dataclasses.replace(
         base, name="comparison_single" if single else "comparison_portfolio",
-        description="F-07 bounded comparison: " + ("one payer swap" if single else "the existing five-trade portfolio")
-                    + " on the market-risk campaign's curves and shocks, fixed-LGM coarse grid; "
-                    "FP64 inputs, pricing compute/storage varied together; arithmetic-consistent P&L anchor.",
-        trades=base.trades[:1] if single else base.trades,
-        cases=(tuple(Case(f"pricing:{name}", Precision.research(pricing=Precision.throughout(name, product=ProductOptions.compensated(name)).pricing))
-                     for name in formats)
-               + compute_cases(stages=("pricing",))
-               + tuple(Case(f"pricing:storage:{name}", Precision(pricing=StagePrecision(name))) for name in formats)))
+        description="Device comparison: " + ("one payer swap" if single else "the five-trade portfolio")
+                    + " of the market-risk campaign, on its curves and shocks, the Bermudan on a fixed LGM and a "
+                    "coarse grid; the products of pricing in one format, everything else float32.",
+        trades=base.trades[:1] if single else base.trades, cases=comparison_cases())
+
+
+def american_swaptions() -> MarketRiskCampaign:
+    """100 American swaptions of a generated USD book (`AMERICAN_BOOK`), each recalibrated in every
+    scenario on ORE's default grid, under 10-day Monte Carlo moves with the covariance of the book's
+    own 500-day history."""
+    request = RunRequestSchema.model_validate_json(gzip.decompress(AMERICAN_BOOK.read_bytes()))
+    scenarios = request.config.market_risk.scenarios
+    request = request.check()
+    factors = request.config.market_risk.scenarios.factors
+    # The market holds every index curve of its currency; the trades, and so the factors, read one.
+    usd = request.market.currency("USD")
+    read = {name: curve for name, curve in usd.index_curves.items() if curve_name("index", name) in factors.names}
+    market = dataclasses.replace(request.market, currencies={"USD": dataclasses.replace(usd, index_curves=read)})
+    pricing = request.config.pricing
+    return MarketRiskCampaign(
+        name="american_swaptions",
+        description="Device comparison: 100 American swaptions in USD from the synthetic dataset generator, up to 20 "
+                    "years to the first exercise on swaps of 2 to 30 years, recalibrated in every scenario on ORE's "
+                    "default grid; the products of pricing in one format, everything else float32.",
+        market_name="USD, the dataset generator's reference-day market (benchmarks/data/american_swaptions.json.gz)",
+        market=market, trades=request.portfolio,
+        covariance=covariance_from_history(np.asarray(scenarios.history), scenarios.horizon_days),
+        horizon_days=scenarios.horizon_days,
+        pricing=dataclasses.replace(pricing, american=dataclasses.replace(
+            pricing.american, bootstrap_tolerance=AMERICAN_TOLERANCE)),
+        cases=comparison_cases(), paths=(2048, 16384), seeds=(1, 2, 3))
 
 
 def rounding_cases(stages, formats, roundings=("nearest", "stochastic")):
@@ -275,7 +318,8 @@ CAMPAIGNS = {"linear": linear, "options": options, "market_risk": market_risk, "
              "market_risk_calibrated": market_risk_calibrated}
 # Campaigns of record above must have published acceptance measurements. These bounded
 # workloads reuse their inputs but supply comparison evidence, not acceptance qualification.
-COMPARISON_CAMPAIGNS = {"comparison_single": lambda: comparison(True), "comparison_portfolio": comparison}
+COMPARISON_CAMPAIGNS = {"comparison_single": lambda: comparison(True), "comparison_portfolio": comparison,
+                        "american_swaptions": american_swaptions}
 
 
 def timing_campaign(name):

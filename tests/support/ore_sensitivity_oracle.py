@@ -61,7 +61,7 @@ import ORE
 from engine.instruments.american_swaption import AmericanSwaptionConfig
 from engine.instruments.bermudan_swaption import BermudanSwaptionConfig
 from engine.instruments.european_swaption import SwaptionConfig
-from engine.market_data.market import Market
+from engine.market_data.market import Market, index_name
 from engine.pricing.config import PricingConfig
 from engine.risk.greeks.bump import SensitivityConfig
 from tests.support.ore_inputs import CCY, DISCOUNT_INDEX, portfolio_inputs, report_columns, sim_market_xml
@@ -120,15 +120,15 @@ def ore_sensitivity_run(market: Market, trades: Sequence, pricing: PricingConfig
     up = _run(market, trades, pricing, config, discount_only=False)
     down = _run(market, trades, pricing, dataclasses.replace(config, curve_shift=-config.curve_shift),
                 discount_only=True)
-    index = up.index
     greeks = {}
     for cfg in trades:
         trade = cfg.trade_id
         moved, ore = up.joint[trade], up.greeks[trade]
         out = {f"delta:discount:{CCY}": moved, f"gamma:discount:{CCY}": moved + down.joint[trade]}
         if hasattr(cfg, "index_tenor_months"):
-            out[f"delta:index:{index}"] = ore[("IndexCurve", index, "delta")]
-            out[f"gamma:index:{index}"] = ore[("IndexCurve", index, "gamma")]
+            index = index_name(CCY, cfg.index_tenor_months)
+            out[f"delta:index:{index}"] = ore[("IndexCurve", up.index, "delta")]
+            out[f"gamma:index:{index}"] = ore[("IndexCurve", up.index, "gamma")]
         if trade in up.vega or _reads_vols(cfg, pricing):
             out[f"vega:{CCY}"] = up.vega.get(trade, np.zeros(np.shape(market.currency(CCY).swaption_vols.vols)))
         out["theta"] = np.asarray(up.theta.get(trade, 0.0))  # no row at all: every Greek and Theta 0
@@ -150,7 +150,7 @@ def _reads_vols(cfg, pricing: PricingConfig) -> bool:
 class _Report:
     """One run's report: per trade, ORE's Delta and Gamma per factor (`(kind, name, "delta" |
     "gamma")` -> `[K]`), the joint forward difference of the two discount factors `[K]`, Vega,
-    Theta and the base NPV; and the run's Ibor index."""
+    Theta and the base NPV; and ORE's name of the run's Ibor index."""
     index: str
     base_npv: Dict[str, float]
     greeks: Dict[str, Dict[tuple, np.ndarray]]

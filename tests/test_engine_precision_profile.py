@@ -8,12 +8,15 @@ import numpy as np
 import pytest
 
 from engine.api.requests import PrecisionSchema, RunRequestSchema
-from engine.precision import ExecutionPolicy, Precision, StagePrecision
+from engine.precision import (
+    ExecutionPolicy, InternalPrecision, Precision, StagePrecision, run_formats, strict_promotion,
+)
 from engine.pricing.config import (
     CALIBRATION_METHODS, CALIBRATION_STRATEGIES, EUROPEAN_ENGINES, JamshidianEngineConfig, LgmSwaptionEngineConfig,
     PricingConfig,
 )
 from engine.run import GreeksConfig, run
+from engine.run.run_request import _run
 from engine.solvers.roots import SOLVERS
 from tests.support import portfolio as shared
 from tests.support.process_memory import drop_compiled_programs
@@ -165,29 +168,61 @@ def _fp32_request(analytic, method, pricing):
 @pytest.mark.usefixtures("_drop_compiled_programs_after_each_case")
 @pytest.mark.parametrize("analytic, method, pricing",
                          [pytest.param(a, "Bump", None, id=a) for a in ANALYTICS] + _matrix_params())
-def test_fp32_analytics_work_without_x64_or_implicit_demotion(analytic, method, pricing):
-    """Every analytic under the float32 profile, with 64-bit mode off; and on every pricing engine,
-    with each option kind it reaches (`_matrix_params`)."""
+def test_fp32_analytics_run_without_float64_or_implicit_demotion(analytic, method, pricing):
+    """Every analytic under the float32 profile, in a process with 64-bit mode on, as production
+    runs it: the run turns it off for itself (`engine.precision.run_formats`), nothing in it asks
+    for float64 by name, and the caller's mode is back after it; and on every pricing engine, with
+    each option kind it reaches (`_matrix_params`)."""
     request = _fp32_request(analytic, method, pricing)
-    # Disabling x64 is a test instrument only. Production never toggles it per job.
-    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(False), warnings.catch_warnings():
+    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(True), warnings.catch_warnings():
         warnings.filterwarnings("error", message="Explicitly requested dtype.*")
         result = run(request)
+        assert jax.config.x64_enabled
+    assert result.numerics["float64_enabled"] is False
     _assert_float32(result)
 
 
 @pytest.mark.usefixtures("_drop_compiled_programs_after_each_case")
 @pytest.mark.parametrize("analytic, method, pricing", _matrix_params(slow_cases=SLOW_WITH_X64))
 def test_fp32_analytics_on_every_engine_with_x64_on(analytic, method, pricing):
-    """The engine matrix as production runs it: 64-bit mode on (`engine` turns it on when
-    imported) and every run under strict promotion, so a float64 value left in a float32 run's
-    arithmetic is an `ImplicitPromotionError`. With 64-bit mode off, as in the test above, no
-    float64 value exists to be left: the Jamshidian European's terms, float64 in float32 runs
-    until 2026-12-08, passed there and failed here."""
+    """The engine matrix's float32 kernels as a run that names float64 somewhere else computes them:
+    64-bit mode on, under strict promotion, so a float64 value left in their arithmetic is an
+    `ImplicitPromotionError`. With it off, as in the test above, no float64 value exists to be
+    left: the Jamshidian European's terms, float64 in float32 runs until 2026-12-08, passed there
+    and failed here."""
     request = _fp32_request(analytic, method, pricing)
-    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(True):
-        result = run(request)
+    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64(True), strict_promotion():
+        result = _run(request)
+    assert result.numerics["float64_enabled"] is True
     _assert_float32(result)
+
+
+@pytest.mark.parametrize("policy, expected", [
+    (Precision(profile="float32"), False),
+    (Precision(profile="float32", pricing=StagePrecision("float32", "bfloat16", "float32")), False),
+    (Precision(), True),
+    (Precision.throughout("float32"), True),  # its internal roles stay float64
+    (Precision(profile="float32", internal=InternalPrecision(*["float32"] * 5, output="float64")), True),
+    (Precision(profile="float32", by_trade={"swap": StagePrecision("float32", "float32", "float64")}), True),
+    (Precision(profile="float32", paired_fraction=0.5), True),
+])
+def test_a_run_has_64_bit_mode_off_exactly_when_no_setting_names_float64(policy, expected):
+    assert policy.names_float64 is expected
+    with jax.enable_x64(True):
+        with run_formats(policy):
+            assert jax.config.x64_enabled is expected
+            assert jnp.arange(3.0).dtype == (jnp.float64 if expected else jnp.float32)
+            with pytest.raises(ValueError, match="promotion"):
+                jnp.ones(2, dtype=jnp.float32) + jnp.ones(2, dtype=jnp.int32)
+        assert jax.config.x64_enabled
+
+
+def test_a_float32_run_leaves_another_threads_64_bit_mode_alone():
+    """A-22: the mode is the run's own thread's, so a float64 job beside it keeps its formats."""
+    from concurrent.futures import ThreadPoolExecutor
+    with jax.enable_x64(True), run_formats(Precision(profile="float32")), ThreadPoolExecutor(1) as pool:
+        assert jnp.zeros(1).dtype == jnp.float32
+        assert pool.submit(lambda: jnp.zeros(1).dtype).result() == jnp.float64
 
 
 def _assert_float32(result):
@@ -268,7 +303,7 @@ def test_invalid_profile_overrides_are_validation_errors(extra):
         PrecisionSchema.model_validate({"profile": "float32", **extra})
 
 
-def test_fp32_kernel_compilation_has_no_fp64_arithmetic(monkeypatch):
+def test_fp32_kernel_compilation_has_no_fp64(monkeypatch):
     import re
     from jax._src import compiler
     request = _request(("exposure", "market_risk", "calibration", "sensitivities"))
@@ -283,12 +318,9 @@ def test_fp32_kernel_compilation_has_no_fp64_arithmetic(monkeypatch):
         executable = original(*args, **kwargs)
         for module in executable.hlo_modules():
             compiled.append(module.name)
-            # Weak Python scalar parameters/constants and data movement are not
-            # arithmetic. Inspect fusion bodies as well as the entry computation.
-            for line in module.to_string().splitlines():
-                if (re.search(r"= f64(?:\[|\s)", line)
-                        and not re.search(r"\b(parameter|constant|convert|copy|fusion|get-tuple-element|dynamic-slice|select)\(", line)):
-                    violations.append((module.name, line))
+            # Fusion bodies as well as the entry computation: no value of any kind is float64.
+            violations.extend((module.name, line) for line in module.to_string().splitlines()
+                              if re.search(r"\bf64\[", line))
         return executable
 
     jax.clear_caches()

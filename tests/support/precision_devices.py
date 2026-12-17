@@ -218,7 +218,8 @@ def main(argv=None) -> int:
     parser.add_argument("--expected-device", help="required device-kind substring, e.g. H100")
     parser.add_argument("--require-native-fp8", action="store_true",
                         help="require matching emitted FP8 instructions for every FP8 operation; HLO alone is insufficient")
-    parser.add_argument("--engine-workloads", nargs="*", choices=("comparison_single", "comparison_portfolio"), default=[])
+    parser.add_argument("--engine-workloads", nargs="*", choices=("comparison_single", "comparison_portfolio", "american_swaptions"),
+                        default=[])
     args = parser.parse_args(argv)
     if args.out is not None:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -255,14 +256,8 @@ def main(argv=None) -> int:
         result["engine_workloads"] = []
         with jax.default_device(device), jax.profiler.trace(str(args.out / "trace")):
             for campaign in args.engine_workloads:
-                from tests.support.precision_campaigns import COMPARISON_CAMPAIGNS
-                labels = {c.label for c in COMPARISON_CAMPAIGNS[campaign]().cases}
                 for name in args.formats or ("float16", "float8_e4m3fn", "float8_e5m2"):
-                    label = "float64" if name == "float64" else f"pricing:{name}"
-                    if name != "float64" and label not in labels:
-                        label = f"pricing:compute:{name}"
-                    timing = _child(campaign, label,
-                                    128, (1, 2, 3), None,
+                    timing = _child(campaign, name, 128, (1, 2, 3), None,
                                     snapshot_directory=str(args.out / campaign / name), cpu_inputs=True)
                     result["engine_workloads"].append({"campaign": campaign, "format": name, "timing": timing})
                     observed = timing["metadata"]["execution_devices"]

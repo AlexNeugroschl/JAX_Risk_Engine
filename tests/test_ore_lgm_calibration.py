@@ -3,6 +3,8 @@ ORE's LGM calibration (`engine.calibration.lgm`) against ORE.
 
   * Helper market values against QuantLib's own `SwaptionHelper.marketValue()`: tenor- and
     date-based helpers, ATM and deal strikes, on a sloped two-curve market.
+  * Helper model values against `AnalyticLgmSwaptionEngine::calculate`'s sum written out term by
+    term; the engine's form of it keeps a cheap helper's digits in float32 (I-131).
   * The bootstrap reprices every helper: model value = market value.
   * End to end (I-47): a Bermudan calibrated to its co-terminal basket and priced on the grid
     equals ORE's `LGMGridSwaptionEngineBuilder` with `Calibration=Bootstrap` -- ORE builds
@@ -12,8 +14,8 @@ ORE's LGM calibration (`engine.calibration.lgm`) against ORE.
     fallback rule 1 moves it.
   * Batched curves (one per path) calibrate exactly as one curve at a time.
 
-AnalyticLgmSwaptionEngine has no Python constructor, so the model value is checked through
-the end-to-end NPV, where any error in it moves the calibrated volatility and the price.
+AnalyticLgmSwaptionEngine has no Python constructor, so against ORE itself the model value is
+checked through the end-to-end NPV, where any error in it moves the calibrated volatility and the price.
 """
 import dataclasses
 
@@ -21,9 +23,11 @@ import jax.numpy as jnp
 import numpy as np
 import ORE
 import pytest
+from scipy.optimize import brentq
+from scipy.stats import norm
 
 from engine.calibration.lgm import (
-    SwapIndexConventions, basket_vols, bootstrap_sigma, build_basket, market_price,
+    SwapIndexConventions, _corrections, _legs, basket_vols, bootstrap_sigma, build_basket, market_price, price_pair,
 )
 from engine.instruments.bermudan_swaption import (
     BermudanSwaptionConfig, underlying_swap, exercisable_dates,
@@ -32,7 +36,7 @@ from engine.instruments.schedules import ibor_index
 from engine.market_data.curves import DiscountCurve, ZeroCurve, log_discount
 from engine.market_data.day_counts import TIME_AXIS_DAY_COUNTER as DC
 from engine.market_data.market import SwaptionVolSurface, ZeroCurveConfig
-from engine.models.lgm import Sigma
+from engine.models.lgm import H, Sigma
 from engine.pricing.config import LgmSwaptionEngineConfig, PricingConfig
 from tests.support.lgm_engine import grid_npv
 from tests.support.ore_lgm_oracle import OreCalibration, ore_lgm_swaption_npv
@@ -84,7 +88,6 @@ def test_tenor_helper_market_value_equals_quantlib(expiry, term, strike):
 
 
 def _atm(instrument):
-    from engine.calibration.lgm import _legs
     return float(_legs(instrument, _curve(DISC_RATES), _curve(INDEX_RATES)).forward)
 
 
@@ -94,6 +97,73 @@ def test_date_helper_market_value_equals_quantlib():
     ore = _ore_helper(expiry, end, 0.0091)
     assert float(market_price(ours, _curve(DISC_RATES), _curve(INDEX_RATES), 0.0091)) == pytest.approx(
         ore.marketValue(), rel=1e-13)
+
+
+#: `(expiry, term, index tenor in months)`. The 30M swap on the 3M index has ten floating coupons, of
+#: which ORE's loop maps nine onto its three fixed ones.
+HELPERS = [("1Y", "9Y", 6), ("5Y", "30Y", 3), ("6M", "18M", 6), ("1Y", "30M", 3), ("2Y", "8Y", 12), ("3M", "1Y", 1)]
+
+
+def _helper(expiry, term, months, strike, dtype=jnp.float64):
+    """The helper `strike` away from the money, with its curves, in `dtype`."""
+    basket = lambda k: build_basket(ASOF, [expiry], [term], SwapIndexConventions(index_tenor_months=months),  # noqa: E731
+                                    deal_strikes=[k])[0]
+    ours = basket(None if strike is None else _atm(basket(None)) + strike)
+    curves = [ZeroCurve.from_config(ZeroCurveConfig(PILLARS, r), dtype=dtype) for r in (DISC_RATES, INDEX_RATES)]
+    return ours.astype(dtype), curves
+
+
+def _ore_sum(instrument, curves, vol, zeta):
+    """`AnalyticLgmSwaptionEngine::calculate`'s sum, its y* by SciPy's Brent to rounding."""
+    legs = _legs(instrument, *curves)
+    S, S_m1 = (np.asarray(x) for x in _corrections(instrument, legs)[:2])
+    forward, D, d0 = float(legs.forward), np.asarray(legs.fixed_df), float(legs.d0)
+    strike = forward if instrument.deal_strike is None else float(instrument.deal_strike)
+    assert abs(strike - forward) <= 3.0 * vol * np.sqrt(instrument.expiry_time)
+    w = 1.0 if strike <= forward else -1.0
+    dH = np.asarray(H(REVERSION, instrument.fixed_pay)) - float(H(REVERSION, instrument.float_start[0]))
+    amounts = (instrument.fixed_accrual * strike - S) * D
+    amounts[-1] += D[-1]
+    start = d0 * (1.0 + float(S_m1))
+    y = brentq(lambda y: np.sum(amounts * np.exp(-dH * y - 0.5 * dH ** 2 * zeta)) - start, -1.0, 1.0, xtol=1e-16,
+               rtol=1e-15)
+    return w * (np.sum(amounts * norm.cdf(w * (y + dH * zeta) / np.sqrt(zeta))) - start * norm.cdf(w * y / np.sqrt(zeta)))
+
+
+@pytest.mark.parametrize("strike", [None, -0.004, 0.004], ids=["atm", "receiver-otm", "payer-otm"])
+@pytest.mark.parametrize("expiry, term, months", HELPERS)
+def test_the_model_value_is_ores_sum(expiry, term, months, strike):
+    """To the rounding of ORE's own form, terms of the notional's size (1) that cancel."""
+    helper, curves = _helper(expiry, term, months, strike)
+    zeta = 0.009 ** 2 * helper.expiry_time
+    model = float(price_pair(helper, *curves, 0.009, REVERSION, zeta)[1])
+    assert model == pytest.approx(_ore_sum(helper, curves, 0.009, zeta), abs=1e-14)
+
+
+@pytest.mark.parametrize("expiry, term, months", HELPERS)
+def test_a_swaption_helper_s_floating_leg_telescopes(expiry, term, months):
+    """What the engine's form of the sum relies on (`_analytic_lgm`): every floating coupon is paid
+    when it ends, where the next begins, and the last when the last fixed coupon is."""
+    helper, _ = _helper(expiry, term, months, None)
+    np.testing.assert_array_equal(helper.float_pay, helper.float_end)
+    np.testing.assert_array_equal(helper.float_start[1:], helper.float_end[:-1])
+    assert helper.float_pay[-1] == helper.fixed_pay[-1]
+
+
+@pytest.mark.parametrize("expiry, term, strike", [("6M", "2Y", -0.018), ("1W", "1Y", 0.002), ("1M", "1Y", 0.006)])
+def test_a_cheap_helper_keeps_its_digits_in_float32(expiry, term, strike):
+    """Helpers worth 1e-6 to 1e-4 of the notional, over 64 model volatilities: the float32 model
+    value within 1e-4 of float64's, ORE's acceptance. ORE's own form leaves the rounding of 1
+    (6e-8), up to 0.1% of such a price, and refused calibrations that had converged (106
+    of 500 market-risk scenarios of one American)."""
+    vol = 0.009
+    exact, rounded = (_helper(expiry, term, 6, strike, dtype) for dtype in (jnp.float64, jnp.float32))
+    zeta = jnp.linspace(0.9 * vol, 1.1 * vol, 64) ** 2 * exact[0].expiry_time
+    reference = np.asarray(price_pair(exact[0], *exact[1], vol, REVERSION, zeta)[1])
+    assert 1e-7 < reference.min() and reference.max() < 2e-4
+    model = price_pair(rounded[0], *rounded[1], jnp.float32(vol), jnp.float32(REVERSION), zeta.astype(jnp.float32))[1]
+    assert model.dtype == jnp.float32
+    np.testing.assert_allclose(np.asarray(model), reference, rtol=1e-4)
 
 
 def test_the_bootstrap_reprices_every_helper():

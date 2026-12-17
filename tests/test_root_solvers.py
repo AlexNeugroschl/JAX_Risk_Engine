@@ -5,20 +5,19 @@ solves with it.
   * The solvers on functions with known roots: both to rounding, elementwise over a batch,
     increasing and decreasing; a bounded root beyond an end is that end; an unbounded one far
     outside its starting window is found; Newton falls back to bisection where its step would
-    leave the bracket; state carried between evaluations; float32 stays float32; a fixed
-    number of steps (no data-dependent loop).
+    leave the bracket or would not shrink fast enough; float32 stays float32; Newton stops once
+    every element has converged.
   * `implicit_root`'s first and second derivatives on roots with known derivatives.
   * On the parity markets (the shared sloped portfolio's options and a tenor basket today):
     every bootstrap bucket reprices its helper to
-    rounding under Newton and equals Bisection's; Jamshidian's x* likewise. Newton's step counts
-    have two steps of margin: two fewer reach the same roots.
+    rounding under Newton and equals Bisection's; Jamshidian's x* likewise. So do options on
+    long swaps at low, flat and negative rates, in float64 and float32 (I-131).
   * The setting on every configuration that solves a root, with its API field, refused by
     name when unknown; ORE parity at t=0 under the reference solver.
   * An American on a path date with an exercise left after its last calibration helper
     (I-82).
 """
 import dataclasses
-from contextlib import contextmanager
 
 import jax
 import jax.numpy as jnp
@@ -43,15 +42,14 @@ from engine.pricing.european import european_terms
 from engine.pricing.legs import path_fixings
 from engine.run import PortfolioRequest, RunConfig, price_portfolio
 from engine.solvers import roots
-from engine.solvers.roots import SOLVERS, Steps, implicit_root, solve
+from engine.solvers.roots import MAX_STEPS, SOLVERS, implicit_root, solve
 from tests.support import portfolio as shared
 
-STEPS = Steps(bisection=100, newton=12)
 EPS = float(np.finfo(np.float64).eps)
 
 
 def _solve(f, params, start, solver, **kw):
-    return solve(f, params, jnp.asarray(start, dtype=jnp.float64), solver=solver, steps=STEPS, **kw)
+    return solve(f, params, jnp.asarray(start, dtype=jnp.float64), solver=solver, **kw)
 
 
 # =============================================================================
@@ -67,13 +65,10 @@ class TestSolve:
             np.testing.assert_allclose(np.asarray(root), np.arcsinh(np.asarray(c)), rtol=4 * EPS, atol=4 * EPS)
 
     def test_a_bounded_root_beyond_an_end_is_that_end(self, solver):
-        """A bootstrap bucket out of reach ends at the bracket's edge (and is flagged there);
-        Newton returns the edge itself, bisection converges to it."""
+        """A bootstrap bucket out of reach ends at the bracket's edge (and is flagged there)."""
         c = jnp.asarray([-1.0, 0.25, 2.0])
         root = np.asarray(_solve(lambda x, c: x - c, c, jnp.full(3, 0.5), solver, increasing=True, bracket=(0.0, 1.0)))
         np.testing.assert_allclose(root, [0.0, 0.25, 1.0], atol=1e-15)
-        if solver == "Newton":
-            assert root[0] == 0.0 and root[2] == 1.0
 
     @pytest.mark.parametrize("target", [25.0, -1e6, 3e12])
     def test_an_unbounded_root_far_outside_the_window_is_bracketed(self, solver, target):
@@ -84,16 +79,9 @@ class TestSolve:
         c = jnp.asarray([0.1, 0.7], dtype=jnp.float32)
         with jax.numpy_dtype_promotion("strict"):
             root = solve(lambda x, c: jnp.sinh(x) - c, c, jnp.zeros(2, dtype=jnp.float32), solver=solver,
-                         steps=Steps(40, 8), increasing=True, window=1.0)
+                         increasing=True, window=1.0)
         assert root.dtype == jnp.float32
         np.testing.assert_allclose(np.asarray(root), np.arcsinh([0.1, 0.7]), rtol=4e-7)
-
-    def test_a_fixed_number_of_steps_and_no_data_dependent_loop(self, solver):
-        """A data-dependent stop is a `while` whose predicate a GPU reads on the host each
-        step (decision A-21); the solver's loop is a fixed-length scan."""
-        jaxpr = str(jax.make_jaxpr(lambda c: _solve(lambda x, c: x ** 3 - c, c, 0.0, solver, increasing=True,
-                                                    window=1.0))(jnp.asarray(0.5)))
-        assert "scan" in jaxpr and "while" not in jaxpr
 
     def test_the_root_has_no_derivative(self, solver):
         """`solve` stops the tangents of its inputs: a nested solve under an outer Newton's
@@ -113,25 +101,54 @@ class TestNewton:
         root = _solve(f, 0.3, 15.0, "Newton", increasing=True, bracket=(-20.0, 20.0))
         assert float(root) == pytest.approx(0.3, abs=4 * EPS)
 
-    def test_more_steps_never_lose_a_converged_root(self):
+    @staticmethod
+    def evaluations(f, params, start, **kw):
+        """The root, and how often the solver's loop evaluated `f`'s derivative."""
+        calls = []
+
+        def counted(x, p):
+            jax.debug.callback(lambda: calls.append(1))
+            return f(x, p)
+
+        root = jax.block_until_ready(_solve(counted, params, start, "Newton", **kw))
+        jax.effects_barrier()
+        return np.asarray(root), len(calls)
+
+    def test_it_stops_once_every_element_has_converged(self):
+        """An easy batch takes a few steps; one hard element (arctan from far out) takes more, and
+        the elements that had converged keep their roots bit for bit while it does."""
+        f = lambda x, c: jnp.arctan(x - c)  # noqa: E731
+        options = dict(increasing=True, bracket=(-20.0, 20.0))
+        c = jnp.asarray([0.1, -0.2, 0.3])
+        easy, few = self.evaluations(f, c, c + 0.01, **options)
+        mixed, more = self.evaluations(f, jnp.append(c, 5.0), jnp.append(c + 0.01, -19.0), **options)
+        assert few <= 4 < more < MAX_STEPS
+        np.testing.assert_array_equal(mixed[:3], easy)
+        np.testing.assert_allclose(mixed, [0.1, -0.2, 0.3, 5.0], atol=20 * EPS)
+
+    @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+    def test_a_root_found_is_kept(self, dtype):
         """y*'s shape (a coupon bond less a strike: exponentials of several rates, its root near
-        0 in a window of 1), for 4,001 strikes: a root once found stays at its rounding whatever
-        the count. Red under `rtsafe`'s second safeguard (bisect unless a step halves an earlier
-        one), tried on 2026-10-07: at the root a rounding-level step need not halve, and the
-        bisection step across the window, still wide on one side, carried the iterate away (the
-        worst root 0.5 off after 5 steps, 3e-11 after 40)."""
-        rates = jnp.arange(1.0, 11.0)
-        amounts = jnp.full(10, 0.03).at[-1].add(1.0)
+        0 in a window of 1), for 4,001 strikes solved together: each is at its rounding, though at
+        a root the steps are rounding and need not halve, which alone would set off a bisection
+        step across a window still wide on one side (2026-10-07: the worst root 0.5 off)."""
+        rates = jnp.arange(1.0, 11.0, dtype=dtype)
+        amounts = jnp.full(10, 0.03, dtype=dtype).at[-1].add(1.0)
 
         def f(x, k):
             return jnp.sum(amounts * jnp.exp(-rates * x[..., None] - 0.5e-4 * rates ** 2), axis=-1) - k
 
-        strikes = jnp.linspace(1.15, 1.35, 4001)
-        reference = _solve(f, strikes, jnp.zeros_like(strikes), "Bisection", increasing=False, window=1.0)
-        for n in (5, 9, 40):
-            root = solve(f, strikes, jnp.zeros_like(strikes), solver="Newton", steps=Steps(0, n), increasing=False,
-                         window=1.0)
-            np.testing.assert_allclose(np.asarray(root), np.asarray(reference), rtol=0, atol=4 * EPS, err_msg=n)
+        strikes = jnp.linspace(1.15, 1.35, 4001, dtype=dtype)
+        newton, bisection = (np.asarray(solve(f, strikes, jnp.zeros_like(strikes), solver=s, increasing=False, window=1.0))
+                             for s in SOLVERS)
+        np.testing.assert_allclose(newton, bisection, rtol=0, atol=4 * float(jnp.finfo(dtype).eps))
+
+    def test_the_steep_side_of_a_sum_of_exponentials_does_not_hold_it_up(self):
+        """From the steep side of exp(-30 x), plain Newton creeps by 1/30 a step (300 steps from
+        here); the bisection step, taken where a step does not halve, does not (I-131)."""
+        root, steps = self.evaluations(lambda x, c: jnp.exp(-30.0 * x) - c, jnp.asarray(1.0), -10.0,
+                                       increasing=False, window=16.0)
+        assert root == pytest.approx(0.0, abs=4 * EPS) and steps < 30
 
     def test_a_zero_derivative_is_a_bisection_step(self):
         root = _solve(lambda x, c: x ** 3 - c, 1e-3, 0.0, "Newton", increasing=True, window=1.0)
@@ -146,7 +163,7 @@ def test_an_unknown_solver_is_refused_by_name():
     with pytest.raises(ValueError, match="solver must be one of"):
         roots.check_solver("Brent")
     with pytest.raises(ValueError, match="bracket or a window"):
-        solve(lambda x, c: x - c, 0.0, jnp.asarray(0.0), solver="Newton", steps=STEPS, increasing=True)
+        solve(lambda x, c: x - c, 0.0, jnp.asarray(0.0), solver="Newton", increasing=True)
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
@@ -156,8 +173,7 @@ class TestImplicitRoot:
 
     @staticmethod
     def root(g, params, solver):
-        return implicit_root(g, params, jnp.zeros(jnp.shape(params)), solver=solver, steps=STEPS, increasing=False,
-                             window=2.0)
+        return implicit_root(g, params, jnp.zeros(jnp.shape(params)), solver=solver, increasing=False, window=2.0)
 
     def test_linear_root(self, solver):
         """g(x, c) = c - x: x* = c, dx*/dc = 1."""
@@ -226,25 +242,6 @@ def problems():
     return out
 
 
-@contextmanager
-def newton_steps(monkeypatch, **counts):
-    """Each `module.CONSTANT` of `counts` (`"ore_lgm.SIGMA_STEPS"`: a Newton count, or a change
-    of it when negative) set for the block, with JAX's caches cleared on entry and exit: jitted
-    programs read the counts when traced, and wrappers of one function share their traces."""
-    modules = {"ore_lgm": ore_lgm, "jamshidian": jamshidian}
-    for name, count in counts.items():
-        module, constant = name.split("__", 1)
-        steps = getattr(modules[module], constant)
-        monkeypatch.setattr(modules[module], constant, Steps(steps.bisection, steps.newton + count if count < 0
-                                                              else count))
-    jax.clear_caches()
-    try:
-        yield
-    finally:
-        monkeypatch.undo()
-        jax.clear_caches()
-
-
 def _bootstraps(problems, solver):
     return [bootstrap_sigma(basket, d, i, v, 0.0, solver) for _, basket, d, i, v in problems]
 
@@ -270,26 +267,37 @@ class TestBootstrapRoots:
             np.testing.assert_allclose(np.asarray(newton.values), np.asarray(bisection.values), rtol=AGREEMENT,
                                        err_msg=label)
 
-    def test_two_newton_steps_fewer_reach_the_same_roots(self, problems, monkeypatch):
-        """The step counts' margin: with two fewer steps for the bucket and for y*, every
-        bucket is already at its full count's root (and with one step each it is not, which
-        shows the counts were changed)."""
-        full = _bootstraps(problems, "Newton")
-        with newton_steps(monkeypatch, ore_lgm__SIGMA_STEPS=-2, ore_lgm__Y_STAR_STEPS=-2):
-            fewer = _bootstraps(problems, "Newton")
-        with newton_steps(monkeypatch, ore_lgm__SIGMA_STEPS=1, ore_lgm__Y_STAR_STEPS=1):
-            one = _bootstraps(problems, "Newton")
-        for (label, *_), a, b in zip(problems, full, fewer):
-            np.testing.assert_allclose(np.asarray(b.values), np.asarray(a.values), rtol=AGREEMENT, err_msg=label)
-        assert max(np.max(np.abs(np.asarray(b.values) / np.asarray(a.values) - 1)) for a, b in zip(full, one)) > 1e-6
-
     def test_an_unattainable_volatility_ends_at_the_ceiling_under_newton(self):
         basket = build_basket(ASOF, ["1Y", "2Y"], ["9Y", "8Y"])
         market = shared.market()
         disc = ZeroCurve.from_config(market.currency("USD").discount_curve)
         result = bootstrap_sigma(basket, disc, disc, np.array([0.9, 0.9]), 0.0, "Newton")
         assert np.all(np.asarray(result.hit_ceiling))
-        assert np.all(np.asarray(result.values) == ore_lgm.SIGMA_BRACKET[1])
+        np.testing.assert_allclose(np.asarray(result.values), ore_lgm.SIGMA_BRACKET[1], rtol=1e-12)
+
+
+#: Flat zero rates and reversions on which the bootstrap's fixed 5 and 7 steps refused options on a
+#: 30-year swap that Bisection fitted (I-131). At a negative rate the strike is negative too, and the
+#: coupons pull against the notional.
+LOW_RATES = (-0.01, -0.005, 0.005, 0.01, 0.015)
+
+
+@pytest.mark.parametrize("dtype, tolerance", [(jnp.float64, 1e-12), (jnp.float32, 2e-5)])
+@pytest.mark.parametrize("reversion", [0.0, 0.03])
+@pytest.mark.parametrize("rate", LOW_RATES)
+def test_an_option_on_a_long_swap_calibrates_whatever_the_rates(rate, reversion, dtype, tolerance):
+    """Every helper of a late first exercise's basket is repriced, at the engine's default solver,
+    well within ORE's 1e-4, at each volatility of 40, 70 and 100bp; float32 fits float64's buckets."""
+    start = ASOF + ORE.Period(16, ORE.Years)
+    expiries = [start + ORE.Period(y, ORE.Years) for y in (0, 1, 5)]
+    maturity = start + ORE.Period(30, ORE.Years)
+    basket = build_basket(ASOF, expiries, [maturity] * 3, deal_strikes=[rate + 0.002] * 3)
+    disc = ZeroCurve(jnp.asarray([0.0, 60.0], dtype=dtype), jnp.asarray([rate, rate], dtype=dtype))
+    index = ZeroCurve(disc.pillar_times, disc.pillar_rates + jnp.asarray(0.001, dtype=dtype))
+    vols = np.array([[0.004], [0.007], [0.010]]) * np.ones(3)
+    result = bootstrap_sigma(basket, disc, index, vols, reversion)
+    assert not np.any(np.asarray(result.hit_ceiling))
+    assert np.max(np.asarray(result.rmse)) < tolerance
 
 
 @pytest.fixture(scope="module")
@@ -333,34 +341,16 @@ def test_jamshidian_s_x_star_is_the_same_under_both_solvers(jamshidian_cases):
 def test_jamshidian_s_x_star_at_extreme_strikes(tenor, forward, payer):
     """A trade's strike is unbounded: from -50% (coupons of the nominal's sign cancelling it, a
     coupon bond not monotone across the window) to 200%, Newton's x* is Bisection's to the
-    formula's own resolution (1e-11 of the nominal at worst, where it cancels; -99% is
-    tests/test_jamshidian.py's, against the exact root)."""
+    formula's own resolution: one unit in x*'s last place moves the price by up to 2e-11 of the
+    nominal where it cancels (30Y at -20%; -99% is tests/test_jamshidian.py's, against the exact
+    root)."""
     from tests.test_jamshidian import _make_cfg, _price_at_t0
     for rate in (-0.5, -0.2, -0.05, 0.0, 0.03, 0.1, 0.6, 2.0):
         cfg = _make_cfg(rate, payer, tenor, forward)
         if rate == -0.5 and payer and tenor == "30Y":
             continue  # the formula cancels away: Bisection's value is itself 3% off the exact root's
         values = {s: _price_at_t0(cfg, JamshidianEngineConfig(0.03, 0.01, s)) for s in SOLVERS}
-        assert abs(values["Newton"] - values["Bisection"]) <= 1e-11 * cfg.notional, (rate, values)
-
-
-def test_the_x_star_step_counts_have_two_steps_of_margin(jamshidian_cases, monkeypatch):
-    """Two fewer steps for x* reach the same roots; one step does not, which shows the count
-    was changed."""
-    model = JamshidianEngineConfig(0.03, 0.01)
-
-    def roots_now():
-        npv = jax.jit(jamshidian.jamshidian_npv, static_argnums=1)
-        return [np.asarray(npv(terms, model, disc, t)) for terms, disc, t in jamshidian_cases]
-
-    full = roots_now()
-    with newton_steps(monkeypatch, jamshidian__X_STAR_STEPS=-2):
-        fewer = roots_now()
-    with newton_steps(monkeypatch, jamshidian__X_STAR_STEPS=1):
-        one = roots_now()
-    for a, b, (terms, _, _) in zip(full, fewer, jamshidian_cases):
-        np.testing.assert_allclose(b, a, atol=NPV_AGREEMENT * terms.nominal, rtol=0)
-    assert any(not np.allclose(a, b, rtol=1e-8, atol=0) for a, b in zip(full, one))
+        assert abs(values["Newton"] - values["Bisection"]) <= 1e-10 * cfg.notional, (rate, values)
 
 
 @pytest.mark.parametrize("name", [cfg.trade_id for cfg in OPTIONS])

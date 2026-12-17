@@ -6,6 +6,7 @@ No production endpoint or pricing implementation is replaced.
 """
 import argparse
 import dataclasses
+import functools
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ from pathlib import Path
 ORE_BATCH_SCENARIOS = 4096
 
 
-def ore_result(schema):
+def ore_result(schema, threads=1):
+    """The request's market risk by ORE, its trades split over `threads` of ORE's own."""
     import numpy as np
     import ORE
 
@@ -46,9 +48,9 @@ def ore_result(schema):
                  if source.dates is not None else business_days_before(request.market.asof, len(history)))
         # Each scenario is valued exactly once. NPV supplies the base anchors in
         # the first batch; later batches never rerun the earlier scenarios.
-        reports = _run(request.market, request.portfolio, history, dates,
-                       horizon, [1 - q for q in request.config.market_risk.quantiles],
-                       request.config.pricing, True, include_npv=start == 0)
+        reports = _run(request.market, request.config.market_risk.scenarios.factors, request.portfolio, history,
+                       dates, horizon, [1 - q for q in request.config.market_risk.quantiles],
+                       request.config.pricing, True, include_npv=start == 0, threads=threads)
         rows = _rows(reports["historical_PnL"])
         windows = list(dict.fromkeys((d1, d2) for d1, d2, _, _ in rows))
         expected = [(dates[i], dates[i + horizon]) for i in range(stop - start)]
@@ -78,13 +80,13 @@ def ore_result(schema):
     return RunResult(request=request, engine=identity, market_risk=result)
 
 
-def ore_job(job):
+def ore_job(job, threads):
     from engine.api.requests import RunRequestSchema
     from engine.api.results import run_result_document
     from engine.api.worker import JobResult
 
     schema = RunRequestSchema.model_validate_json(job.request)
-    result = ore_result(schema)
+    result = ore_result(schema, threads)
     document, artifacts = run_result_document(result, schema, job.id, f"/runs/{job.id}/artifacts")
     # This identity is explicit even though the HTTP/queue plumbing is shared.
     body = document.model_dump(mode="json")
@@ -103,6 +105,7 @@ def main(argv=None):
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument("--expected-gpu")
+    parser.add_argument("--ore-threads", type=int, default=1)
     args = parser.parse_args(argv)
     from demos.benchmark_reporting import atomic_json
     from engine.api.worker import serve
@@ -124,9 +127,10 @@ def main(argv=None):
     atomic_json(args.metadata, {"status": "ok", "implementation": args.implementation,
                                "backend": args.backend,
                                "devices": [f"{d.platform}:{d.id} ({d.device_kind})" for d in devices],
+                               "ore_threads": args.ore_threads if args.implementation == "ore" else None,
                                "environment": execution_environment(), "pid": os.getpid()})
     return serve(args.queue, lock_path=args.lock, parent_pid=args.parent_pid,
-                 price=ore_job if args.implementation == "ore" else None)
+                 price=functools.partial(ore_job, threads=args.ore_threads) if args.implementation == "ore" else None)
 
 
 if __name__ == "__main__":

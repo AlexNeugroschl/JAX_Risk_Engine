@@ -14,9 +14,11 @@ Hull-White model was a second pipeline selected by passing a `SimulationConfig` 
 that shape is retired.
 
 Concurrency: `price_portfolio` may be called from several threads at once. Every precision is
-an explicit dtype of the run's own arrays (`engine.precision`) and `jax_enable_x64` is set once,
-when `engine` is imported, never per run; the pipeline keeps no module-level state and never
-reads ORE's global evaluation date (trades carry their own, I-64). The lock that serialized runs while the flag was switched per precision went on 2026-10-01.
+an explicit dtype of the run's own arrays (`engine.precision`) and `jax_enable_x64` is set for the
+process once, when `engine` is imported (`engine.run.run` changes it for its own thread alone);
+the pipeline keeps no module-level state and never reads ORE's global evaluation date (trades
+carry their own, I-64). The lock that serialized runs while the flag was switched for the whole
+process went on 2026-10-01.
 """
 import dataclasses
 from dataclasses import dataclass, field

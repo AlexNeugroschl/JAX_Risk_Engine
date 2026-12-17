@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 import engine.run.run_request as run_request
-from engine.precision import Precision
+from engine.precision import InternalPrecision, Precision
 from engine.run import JamshidianEngineConfig, PricingConfig, run
 from tests.test_run_request import _config, _request
 
@@ -48,8 +48,16 @@ def _plant(monkeypatch, step):
     monkeypatch.setattr(run_request, "_price_portfolio", planted)
 
 
-def _float32(request):
-    return dataclasses.replace(request, config=dataclasses.replace(request.config, precision=Precision(profile="float32")))
+def _float32(request, **settings):
+    """`request` under the float32 profile; with `settings`, e.g. a float64 internal role, which
+    keeps 64-bit mode on."""
+    return dataclasses.replace(request, config=dataclasses.replace(
+        request.config, precision=Precision(profile="float32", **settings)))
+
+
+#: The float32 profile's internal roles but one, which a run without Greeks does not read: the run
+#: names float64, so 64-bit mode stays on.
+FLOAT64_GREEKS = dataclasses.replace(InternalPrecision.throughout("float32"), greeks="float64")
 
 
 def _mix_float64_with_float32(result):
@@ -82,10 +90,18 @@ class TestARunRefusesImplicitPromotion:
 
     def test_an_unrounded_widening_in_a_float32_run(self, monkeypatch, standard_process):
         _plant(monkeypatch, _widen_float32_unrounded)
-        refusal = _refusal(_float32(_request(("npv",))))
+        refusal = _refusal(_float32(_request(("npv",)), internal=FLOAT64_GREEKS))
         assert type(refusal).__name__ == "ImplicitPromotionError"
         assert "_widen_float32_unrounded: return cube * np.float64(1.0)" in str(refusal)
         assert "mixes float32 and float64" in str(refusal)
+
+    def test_nothing_can_widen_a_run_that_names_no_float64(self, monkeypatch, standard_process):
+        """The same step in a run with 64-bit mode off: the float64 constant is float32 there, so
+        there is no mix to refuse and the value keeps its format."""
+        seen = []
+        _plant(monkeypatch, lambda result: seen.append(_widen_float32_unrounded(result).dtype))
+        run(_float32(_request(("npv",))))
+        assert seen == [jnp.float32]
 
     def test_the_mix_is_allowed_outside_a_run(self, standard_process):
         """The same operations in the user's own code: standard promotion, float64."""
@@ -126,7 +142,7 @@ class TestTheLeaksThePhase0SurveyFound:
         jamshidian = PricingConfig(european="Jamshidian", jamshidian=JamshidianEngineConfig(0.03, 0.01))
         request = _request(("npv",), names=("european-payer",), config=_config(pricing=jamshidian))
         with jax.numpy_dtype_promotion("strict"):
-            low = run(_float32(request))
+            low = run(_float32(request, internal=FLOAT64_GREEKS))
         exact = run(request)
         np.testing.assert_allclose(low.portfolio.base_npv_per_trade, exact.portfolio.base_npv_per_trade, rtol=1e-4)
 

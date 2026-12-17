@@ -1,4 +1,5 @@
 """API timings must include result retrieval and never duplicate ORE scenario valuation."""
+import dataclasses
 import json
 from pathlib import Path
 
@@ -6,7 +7,7 @@ import httpx
 import numpy as np
 import pytest
 
-from benchmarks.api_comparison import compare, request_body, timed_request, write_report
+from benchmarks.api_comparison import ORE_PACKAGE, basel, compare, load_points, request_body, timed_request, write_report
 from benchmarks.api_worker import ore_result
 from engine.api.requests import RunRequestSchema
 from tests.support.precision_campaigns import comparison
@@ -52,7 +53,7 @@ def test_ore_executes_once_and_reuses_trade_pnl(monkeypatch):
     monkeypatch.setattr("tests.support.ore_market_risk_oracle._run", run)
     result = ore_result(RunRequestSchema.model_validate(body)).market_risk
     assert len(calls) == 1
-    assert calls[0][0][-1] is True and calls[0][1] == {"include_npv": True}
+    assert calls[0][0][-1] is True and calls[0][1] == {"include_npv": True, "threads": 1}
     np.testing.assert_array_equal(result.pnl[:, 0], pnl)
     np.testing.assert_array_equal(result.portfolio_pnl, pnl)
     assert result.base_npv == 1000.
@@ -62,8 +63,17 @@ def test_ore_executes_once_and_reuses_trade_pnl(monkeypatch):
     assert result.risk["ES_99"] == stats.expectedShortfall(.99)
 
 
+def test_ores_threads_do_not_move_its_numbers():
+    """ORE's multi-threaded valuation engine splits the trades and returns the same P&L, so the
+    baseline may use every core."""
+    schema = RunRequestSchema.model_validate(request_body(comparison(), 128, 1, "float64", "inline"))
+    one, four = (ore_result(schema, threads=n).market_risk for n in (1, 4))
+    np.testing.assert_array_equal(four.pnl, one.pnl)
+    assert four.base_npv_per_trade == one.base_npv_per_trade and four.risk == one.risk
+
+
 def test_ore_does_not_silently_ignore_precision():
-    body = request_body(comparison(True), 128, 1, "pricing:float32", "inline")
+    body = request_body(comparison(True), 128, 1, "float32", "inline")
     with pytest.raises(ValueError, match="float64 only"):
         ore_result(RunRequestSchema.model_validate(body))
 
@@ -76,7 +86,7 @@ def test_native_batches_do_not_repeat_or_omit_scenarios(monkeypatch):
     calls = []
 
     def counted(*args, **kwargs):
-        calls.append((np.array(args[2]), kwargs["include_npv"]))
+        calls.append((np.array(args[3]), kwargs["include_npv"]))
         return _run(*args, **kwargs)
 
     monkeypatch.setattr("benchmarks.api_worker.ORE_BATCH_SCENARIOS", 64)
@@ -140,11 +150,11 @@ def saved_point(root, implementation="ore", shift=0.):
                                      "portfolio/PnL": np.arange(128.) + shift})
     samples = [{"seed": 1, "phase": phase, "seconds": 2. if implementation == "ore" else 1.,
                 "run_id": f"{implementation}-{phase}", "snapshot": "sample.npz", "compiles": 0}
-               for phase in ("first", "repeat")]
+               for phase in (("repeat",) if implementation == "ore" else ("first", "repeat"))]
     return {"campaign": "comparison_single", "implementation": implementation, "backend": "cpu", "paths": 128,
             "label": "ore:float64" if implementation == "ore" else "float64", "status": "ok", "root": str(root),
             "seeds": [1], "repeats": 1, "output": "inline", "samples": samples,
-            "environment": {"environment": {"engine": "same", "tool_digest": "same", "versions": {"ore": "same"}}}}
+            "environment": {"environment": {"engine": "same", "tool_digest": "same", "versions": {ORE_PACKAGE: "1.8"}}}}
 
 
 def test_speedup_requires_matched_outputs_and_complete_fresh_jobs(tmp_path):
@@ -158,12 +168,60 @@ def test_speedup_requires_matched_outputs_and_complete_fresh_jobs(tmp_path):
     assert report["comparisons"][1]["ore_speedup"] is None
 
 
-def test_bad_accuracy_retains_time_but_withholds_speedup(tmp_path):
+def test_a_miss_is_shown_beside_its_time_and_speedup(tmp_path):
     ore = saved_point(tmp_path / "ore")
     jax = saved_point(tmp_path / "jax", "jax", shift=1.)
     row = write_report(tmp_path, [ore, jax], 1e-4, 1e-8)["comparisons"][1]
-    assert row["accuracy"] == "FAIL" and row["ore_speedup"] is None
-    assert row["repeat_median_seconds"] == 1.
+    assert row["accuracy"] == "FAIL" and row["ore_speedup"] == 2. and row["repeat_median_seconds"] == 1.
+    assert row["pnl_error"] == pytest.approx(1. / 127.)
+    assert row["basel"]["green"] and row["basel"]["passes"] is None   # one seed: no sampling error
+    (line,) = [l for l in (tmp_path / "report.md").read_text(encoding="utf-8").splitlines() if "jax / cpu" in l]
+    assert "2.0000" in line and "7.87e-03" in line and "FAIL" in line and "green" in line
+
+
+def test_the_basel_label_follows_a_11(tmp_path):
+    """The attribution test at every seed, and the VaR/ES errors against their spread over seeds."""
+    rng = np.random.default_rng(0)
+    pnl = [rng.standard_normal(400) for _ in range(3)]
+
+    def pairs(change):
+        out = []
+        for i, x in enumerate(pnl):
+            files = tmp_path / f"{i}-ore.npz", tmp_path / f"{i}-run.npz"
+            for file, y in zip(files, (x, change(x))):
+                np.savez(file, **{"portfolio/PnL": y, "portfolio/VaR_99": np.sort(-y)[-4]})
+            out.append(files)
+        return out
+
+    exact = basel(pairs(lambda x: x))
+    assert exact["passes"] is True and exact["error_share"] == 0. and exact["spearman"] == pytest.approx(1.)
+    close = basel(pairs(lambda x: x * 1.05))
+    assert close["green"] and close["error_share"] > 0.01 and close["passes"] is False
+    noise = basel(pairs(lambda x: rng.standard_normal(400)))
+    assert not noise["green"] and noise["passes"] is False
+    assert basel(pairs(lambda x: x)[:2])["passes"] is None
+
+
+def test_an_ore_baseline_is_reused_by_later_engine_versions(tmp_path):
+    """ORE's result depends on the request and on ORE; the engine's points come from one version."""
+    from demos.benchmark_reporting import atomic_json
+
+    ore, jax = saved_point(tmp_path / "ore"), saved_point(tmp_path / "jax", "jax")
+    jax["environment"]["environment"]["engine"] = "later"
+    assert write_report(tmp_path, [ore, jax], 1e-4, 1e-8)["comparisons"][1]["accuracy"] == "PASS"
+    jax["environment"]["environment"]["versions"][ORE_PACKAGE] = "1.9"
+    with pytest.raises(ValueError, match="ORE versions differ"):
+        compare(ore, jax, 1e-4, 1e-8)
+    other = saved_point(tmp_path / "other", "jax")
+    other["label"] = "float32"
+    requests = []
+    for point in (jax, other):
+        request = {k: point[k] for k in ("campaign", "implementation", "backend", "label", "paths")}
+        requests.append({**request, "directory": Path(point.pop("root")).name})
+        atomic_json(tmp_path / requests[-1]["directory"] / "result.json", {**point, **requests[-1]})
+    atomic_json(tmp_path / "manifest.json", {"schema_version": 2, "transport": "api", "requests": requests})
+    with pytest.raises(ValueError, match="different source trees"):
+        load_points([tmp_path])
 
 
 def test_financial_settings_and_output_modes_must_match(tmp_path):
@@ -187,14 +245,15 @@ def test_real_http_ore_and_jax_comparison(tmp_path, workload):
     from benchmarks.comparison import main
     from engine.api.job_queue import WorkerLock
 
-    assert main(["--out", str(tmp_path), "--paths", "128", "--backends", "cpu", "--formats", "float64", "float32",
-                 "--workloads", workload, "--repeats", "1", "--timeout", "180"]) == 0
+    assert main(["--out", str(tmp_path), "--paths", "128", "--backends", "ore", "cpu", "--formats", "float64",
+                 "float32", "--workloads", workload, "--repeats", "1", "--timeout", "180"]) == 0
     report = json.loads((tmp_path / "comparison.json").read_text())
     assert report["transport"] == "api" and len(report["points"]) == 3
-    assert all(row["accuracy"] == "PASS" for row in report["comparisons"])
+    assert all(row["accuracy"] == "PASS" and row["ore_speedup"] > 0 for row in report["comparisons"])
     for point in report["points"]:
-        assert len(point["samples"]) == 4
-        assert len({s["run_id"] for s in point["samples"]}) == 4
+        count = 4 if point["implementation"] == "jax" else 3   # ORE has no first, compiling job
+        assert len(point["samples"]) == count
+        assert len({s["run_id"] for s in point["samples"]}) == count
         assert all(s["seconds"] > 0 for s in point["samples"])
         if point["implementation"] == "jax":
             assert sum(s["compiles"] for s in point["samples"] if s["phase"] == "repeat") == 0

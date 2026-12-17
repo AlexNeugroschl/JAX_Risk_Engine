@@ -7,6 +7,7 @@ import pytest
 
 from benchmarks.comparison import FORMATS, WORKLOADS, build_report, collect, compatible, load_points, main, markdown
 from demos.benchmark_reporting import atomic_json, named_errors
+from engine.precision import ProductOptions, StagePrecision
 from tests.support.precision_campaigns import CAMPAIGNS, COMPARISON_CAMPAIGNS
 from tests.support.precision_timing import CaseTiming, json_settings, workload_settings
 
@@ -87,8 +88,8 @@ def test_output_contract_must_match(tmp_path, arrays, reason):
 
 def test_report_joins_errors_timing_uncertainty_and_misses(tmp_path):
     points = [point(tmp_path), point(tmp_path, paths=64),
-              point(tmp_path, "gpu", "pricing:float8_e4m3fn", shift=10.),
-              point(tmp_path, "gpu", "pricing:float8_e4m3fn", paths=64, shift=10.)]
+              point(tmp_path, "gpu", "float8_e4m3fn", shift=10.),
+              point(tmp_path, "gpu", "float8_e4m3fn", paths=64, shift=10.)]
     data = build_report(points)
     assert data["comparisons"][2]["accuracy"] == "FAIL"
     assert all(r["paths"] is None for r in data["equal_accuracy"])
@@ -185,7 +186,7 @@ def test_merge_refuses_duplicate_and_tampered_results(tmp_path):
 
 
 @pytest.mark.parametrize("arguments", [
-    ["--seeds", "1", "1", "2"], ["--seeds", "1", "2"], ["--seeds", "-1", "2", "3"],
+    ["--seeds", "1", "1", "2"], ["--transport", "direct", "--seeds", "1", "2"], ["--seeds", "-1", "2", "3"],
     ["--paths", "33"], ["--paths", "64"], ["--paths", "128", "128"], ["--rtol", "nan"], ["--atol", "-1"],
     ["--timeout", "0"], ["--formats", "float64", "float64"]])
 def test_invalid_requests_fail_before_launch(tmp_path, arguments):
@@ -195,14 +196,71 @@ def test_invalid_requests_fail_before_launch(tmp_path, arguments):
     assert not list(tmp_path.iterdir())
 
 
+def test_a_tpu_float64_point_is_reported_unsupported_without_a_launch(tmp_path, monkeypatch):
+    launched = []
+    monkeypatch.setattr("benchmarks.comparison.launch_worker", lambda command, *args: launched.append(command) or 1)
+    collect(tmp_path, [32], [1, 2, 3], ["tpu"], ["float64", "float32"], ["comparison_single"], 1.)
+    rows = {p["label"]: p for p in load_points([tmp_path])}
+    assert rows["float64"]["status"] == "unsupported" and "no float64 units" in rows["float64"]["reason"]
+    assert rows["float32"]["status"] == "failed" and len(launched) == 1
+    assert "no float64 units" in (tmp_path / "report.md").read_text()
+
+
+def test_every_format_prices_the_comparison_workload():
+    """Each format's figures are finite and near float64's, the nearer the wider the format: plain
+    FP16 and FP8 products overflow on a notional, so their rows would say nothing (2026-12-17)."""
+    from engine.precision import Precision
+
+    campaign = COMPARISON_CAMPAIGNS["comparison_portfolio"]()
+    scenarios = campaign.scenarios(256, 1)
+    reference = np.asarray(campaign.run(scenarios, Precision()).portfolio_pnl)
+    bounds = {"float32": 1e-5, "bfloat16_3x": 1e-4, "float16": 1e-2, "bfloat16": 5e-2, "float8_e4m3fn": 0.3,
+              "float8_e5m2": 0.5}
+    assert set(bounds) == set(FORMATS) - {"float64"}
+    for case in campaign.cases:
+        if case.label in bounds:
+            pnl = np.asarray(campaign.run(scenarios, case.precision).portfolio_pnl, dtype=np.float64)
+            assert np.max(np.abs(pnl - reference)) <= bounds[case.label] * np.max(np.abs(reference)), case.label
+
+
+def test_every_comparison_case_runs_on_every_device():
+    """Nothing in a case names float64, so a TPU admits it: natively, or as emulation the run allows."""
+    from types import SimpleNamespace
+    tpu = SimpleNamespace(platform="tpu", device_kind="TPU v6e")
+    for name, build in COMPARISON_CAMPAIGNS.items():
+        campaign = build()
+        assert set(FORMATS) <= {"float64"} | {c.label for c in campaign.cases}
+        for case in campaign.cases:
+            assert not case.precision.names_float64
+            assert case.precision.validate_execution(stages=("simulation", "pricing"), trades=campaign.trades,
+                                                     device=tpu) is tpu
+
+
+def test_the_american_book_is_the_generators_and_prices_as_ore():
+    """The kept book is a run request as the generator writes it; a few of its trades, the workload's
+    market, shocks and settings as they are, equal ORE's historical P&L."""
+    from benchmarks.api_comparison import request_body
+    from benchmarks.api_worker import ore_result
+    from engine.api.requests import RunRequestSchema
+    from engine.run import run
+
+    campaign = COMPARISON_CAMPAIGNS["american_swaptions"]()
+    assert len(campaign.trades) == 100 and {t.product for t in campaign.trades} == {"american_swaption"}
+    assert list(campaign.market.currency("USD").index_curves) == ["USD-SIMINDEX-12M"]
+    few = dataclasses.replace(campaign, trades=tuple(sorted(campaign.trades, key=lambda t: t.maturity_date))[::40])
+    schema = RunRequestSchema.model_validate(request_body(few, 128, 1, "float64", "inline"))
+    ours, theirs = run(schema.check()).market_risk, ore_result(schema).market_risk
+    notional = np.asarray([t.notional for t in few.trades])
+    np.testing.assert_allclose(np.asarray(ours.pnl) / notional, theirs.pnl / notional, rtol=0, atol=1e-7)
+    assert ours.risk["VaR_99"] == pytest.approx(theirs.risk["VaR_99"], rel=1e-5)
+
+
 def test_workloads_reuse_campaign_definitions_and_capture_all_inputs():
     base = CAMPAIGNS["market_risk"]()
     portfolio = COMPARISON_CAMPAIGNS["comparison_portfolio"]()
     single = COMPARISON_CAMPAIGNS["comparison_single"]()
     assert set(WORKLOADS) == set(COMPARISON_CAMPAIGNS)
     assert set(COMPARISON_CAMPAIGNS).isdisjoint(CAMPAIGNS)
-    assert set(FORMATS) == {"float64"} | {c.precision.pricing.compute for c in portfolio.cases
-                                        if c.label.count(":") == 1}
     assert [t.trade_id for t in portfolio.trades] == [t.trade_id for t in base.trades]
     assert single.trades == portfolio.trades[:1]
     a, b = workload_settings(base), workload_settings(portfolio)
@@ -210,24 +268,17 @@ def test_workloads_reuse_campaign_definitions_and_capture_all_inputs():
     assert "date" in b["market"]["asof"]
     for case in portfolio.cases:
         policy = json_settings(case.precision)
-        assert policy["simulation"]["compute"] == "float64"
-        varied = case.precision.pricing.storage if ":storage:" in case.label else case.precision.pricing.compute
-        assert varied in case.label
+        assert set(policy["internal"].values()) == {"InternalPrecision", "float32"}
+        assert policy["simulation"]["compute"] == "float32"
+        assert case.precision.pricing == StagePrecision("float32", case.label, "float32",
+                                                        product=ProductOptions.single(case.label))
+        assert case.precision.pricing.product.shared_terms == 1
     json.dumps(b, allow_nan=False)
-
-
-def test_fp16_policies_isolate_storage_and_product_errors():
-    cases = {c.label: c.precision.pricing for c in COMPARISON_CAMPAIGNS["comparison_single"]().cases}
-    combined, compute, storage = (cases[k] for k in
-        ("pricing:float16", "pricing:compute:float16", "pricing:storage:float16"))
-    assert (combined.storage, combined.compute, combined.accumulate) == ("float16", "float16", "float32")
-    assert (compute.storage, compute.compute, compute.accumulate) == ("float32", "float16", "float32")
-    assert (storage.storage, storage.compute, storage.accumulate) == ("float16", "float64", "float64")
 
 
 def test_independent_reference_is_used_and_convergence_retained(tmp_path):
     baseline = point(tmp_path, paths=32)
-    candidate = point(tmp_path, label="pricing:float16", paths=32, shift=.25)
+    candidate = point(tmp_path, label="float16", paths=32, shift=.25)
     reference = point(tmp_path, label="float64:reference", paths=128)
     reference["seeds"] = reference["timing"]["seeds"] = [101, 102, 103]
     reference["timing"]["snapshots"] = {str(s): f"seed-{s}.npz" for s in reference["seeds"]}
@@ -246,8 +297,8 @@ def test_independent_reference_is_used_and_convergence_retained(tmp_path):
 @pytest.mark.parametrize("args", [
     ["--reference-seeds", "1", "101", "102"], ["--reference-seeds", "101", "102"],
     ["--reference-paths", "256"], ["--reference-seeds", "101", "102", "103", "--reference-paths", "129"],
-    ["--seeds", "1", "2", str(2 ** 32)], ["--policies", "storage", "storage"]])
-def test_invalid_reference_or_policy_is_refused_before_work(tmp_path, args):
+    ["--seeds", "1", "2", str(2 ** 32)], ["--batch-size", "0"], ["--ore-threads", "0"], ["--transport", "direct", "--backends", "ore", "cpu"]])
+def test_an_invalid_reference_batch_or_backend_is_refused_before_work(tmp_path, args):
     with pytest.raises(SystemExit) as exc:
         main(["--out", str(tmp_path), *args])
     assert exc.value.code == 2

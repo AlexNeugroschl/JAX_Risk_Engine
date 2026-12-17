@@ -3,7 +3,7 @@
 `diagnostics="counts"` measures instead of changing anything: how many operand values each
 product of the stage could not hold (overflow, underflow, subnormal), reported per stage in the
 analytic's `PrecisionReport.product_ranges` (`engine.precision.diagnostics`)."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from engine.precision.formats import format_of
 
@@ -64,6 +64,15 @@ class ProductOptions:
                    scaling="power_of_two" if fmt.base in ("float16", "float8_e4m3fn", "float8_e5m2") else "none",
                    shared_format="e4m3" if fmt.shared_dtype else "same",
                    bf16_padding="gemm8" if fmt.product == "bfloat16_3x" else "none")
+
+    @classmethod
+    def single(cls, compute):
+        """One pass per product, with only what `compute` needs to be computed as itself: operands
+        scaled into range by powers of two in float16 and FP8, whose largest values (65,504; 448 and
+        57,344) a notional's products exceed, e5m2 beside the e4m3 operand its units take, and
+        bfloat16's three passes padded where a GPU would round them. `compensated` without its
+        second term."""
+        return replace(cls.compensated(compute), shared_terms=1)
 
     def description(self, compute):
         self.validate(compute)

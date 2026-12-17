@@ -90,7 +90,7 @@ def test_invalid_emulation_settings_fail_instead_of_silently_changing_dispatch(m
         product_execution("float8_e4m3fn", H100)
 
 
-@pytest.mark.parametrize("label", ["float64", "pricing:float8_e4m3fn"])
+@pytest.mark.parametrize("label", ["float64", "float8_e4m3fn"])
 @pytest.mark.parametrize("inherited", ["--xla_gpu_enable_triton_gemm=true", "--xla_gpu_enable_triton_gemm=false"])
 def test_comparison_auto_keeps_the_same_inherited_emitter_for_all_formats(tmp_path, monkeypatch, label, inherited):
     from benchmarks.comparison import worker

@@ -106,11 +106,12 @@ explicitly selects FP32-carrier products and requires that permission.
 
 Native means an engine/compiler route request, not proof of physical instructions.
 FP8 requests are no longer refused because previous instruction or financial
-qualification is missing. TPU low-format candidates are submitted to the compiler:
-BF16 uses its explicit algorithm; FP8 uses typed operands and DEFAULT; FP16 and
-TF32 use explicit algorithms that the tested TPU compiler rejected. Compiler errors
-propagate; there is no catch-and-emulate fallback. Shape-dependent widening remains
-possible, and requires separate lowering/profiler inspection.
+qualification is missing. On a TPU, BF16 uses its explicit algorithm and FP8 typed operands
+with DEFAULT precision. The compiler rejects native FP16 and TF32 (a v6e, October 2026), so
+since 2026-12-17 the engine counts both as emulated there: `mode=native` refuses them before any
+work, and `allow_emulation` runs them on FP32 carriers. Other compiler errors propagate; there is
+no catch-and-emulate fallback. Shape-dependent widening remains possible, and requires separate
+lowering/profiler inspection.
 
 Known FP16 subnormal and unpadded GPU BF16-three-pass issues are reported in
 resolved policy metadata, without forbidding the experiment. Product corrections
@@ -131,8 +132,14 @@ on the worker before numerical work. The immutable context records the stages an
 internal roles actually used and is passed through the analytics. Unused FP64
 declarations do not block an FP32-only analytic. Standalone numerical helpers retain
 their own entry/tracing guards.
-Policies and prepared array dtypes participate in JIT specialization; no per-job
-x64 flag toggling or global precision context is used.
+Policies and prepared array dtypes participate in JIT specialization.
+
+**Runs that name no float64** (since 2026-12-17, I-130). `engine.run.run` turns JAX's 64-bit mode off
+for a run when no stage, override or internal role names float64 and no paired sample is asked for:
+`profile="float32"`, with any compute format for pricing's products. No float64 value can then exist
+in the run, so none can be used unseen. The switch is JAX's per-thread context: the process's setting
+and other threads are unchanged (decision A-22). `numerics["float64_enabled"]` in the result says
+which mode the run had. A run that names float64 anywhere keeps 64-bit mode on.
 
 Every complete run, including calibration-only runs, carries `numerics`: the
 resolved profile, role dtypes, backend requirements, declared placement, compiler

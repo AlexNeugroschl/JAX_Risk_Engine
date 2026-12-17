@@ -6,6 +6,7 @@ import weakref
 
 import pytest
 
+from engine.risk.market import RateRiskFactors
 from tests.support import ore_market_risk_oracle as oracle
 from tests.support.ore_inputs import PortfolioInputs
 from tests.support.parity_sweep import case
@@ -39,8 +40,8 @@ def test_a_failed_ore_run_releases_reader_owners_and_preserves_its_error(monkeyp
     monkeypatch.setattr(PortfolioInputs, "run", fail)
     risk = fixture.market_risk
     with pytest.raises(RuntimeError, match="intentional ORE calibration failure") as error:
-        oracle._run(fixture.market, fixture.trades, risk.history, risk.dates,
-                    risk.horizon_days, [.05], fixture.pricing, False)
+        oracle._run(fixture.market, RateRiskFactors.from_market(fixture.market), fixture.trades, risk.history,
+                    risk.dates, risk.horizon_days, [.05], fixture.pricing, False)
     gc.collect()
     assert str(error.value) == "intentional ORE calibration failure"
     assert readers and all(reader() is None for reader in readers)

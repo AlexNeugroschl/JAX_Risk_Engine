@@ -15,10 +15,24 @@ import zipfile
 
 from demos.benchmark_reporting import atomic_json, default_out, launch_worker, named_errors, read_json
 
-FORMATS = ("float64", "float32", "float16", "bfloat16", "float8_e4m3fn", "float8_e5m2")
-POLICIES = ("combined", "compute", "storage")
+#: float64 is the engine's reference run; every other row is float32 throughout but for pricing's
+#: matrix products, in the named format (`tests.support.precision_campaigns.comparison_cases`).
+FORMATS = ("float64", "float32", "bfloat16_3x", "bfloat16", "float16", "float8_e4m3fn", "float8_e5m2")
 BACKENDS = {"cpu": "cpu", "gpu": "cuda,cpu", "tpu": "tpu,cpu"}
-WORKLOADS = ("comparison_single", "comparison_portfolio")
+#: The ORE baseline, a row of the API comparison like any device's.
+ORE = "ore"
+SMOKE_WORKLOADS = ("comparison_single", "comparison_portfolio")
+WORKLOADS = (*SMOKE_WORKLOADS, "american_swaptions")
+#: Scenarios revalued in one call, more than a run's default of 256: each call has a fixed launch
+#: cost on an accelerator. The grid engine takes fewer where its memory budget holds fewer.
+BATCH_SIZE = 4096
+
+
+def unsupported(backend, name):
+    """Why `backend` cannot run format `name`, or None: such a point is reported, not launched."""
+    if backend == "tpu" and name == "float64":
+        return "a TPU has no float64 units and the engine refuses its emulation; its runs are read against float64 on a CPU"
+    return None
 
 
 def worker(arguments, destination):
@@ -51,7 +65,7 @@ def worker(arguments, destination):
     # An inherited JAX_DEFAULT_DEVICE must not turn a requested GPU point into CPU work.
     with jax.default_device(devices[0]):
         timing = _child(arguments["campaign"], arguments["label"], arguments["paths"], arguments["seeds"], None,
-                        snapshot_directory=str(destination), cpu_inputs=True)
+                        snapshot_directory=str(destination), cpu_inputs=True, batch_size=arguments.get("batch_size"))
     reason = "warm compilation" if timing["warm_compiles"] else None
     observed = timing["metadata"]["execution_devices"]
     if not observed or any(not d.startswith(expected + ":") for d in observed):
@@ -63,7 +77,7 @@ def worker(arguments, destination):
 
 
 def collect(directory, paths, seeds, backends, formats, workloads, timeout, rtol=1e-4, atol=1e-8,
-            policies=("combined",), reference_seeds=None, reference_paths=None, gemm="auto", expected_gpu=None):
+            reference_seeds=None, reference_paths=None, gemm="auto", expected_gpu=None, batch_size=BATCH_SIZE):
     """Persist the full expected matrix before starting; never reuse stale worker results."""
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -73,24 +87,23 @@ def collect(directory, paths, seeds, backends, formats, workloads, timeout, rtol
     for campaign in workloads:
         for backend in backends:
             for name in formats:
-                for policy in (("combined",) if name == "float64" else policies):
-                    for count in paths:
-                        label = "float64" if name == "float64" else f"pricing:{name}" if policy == "combined" else f"pricing:{policy}:{name}"
-                        point = {"campaign": campaign, "backend": backend, "label": label,
-                                 "paths": count, "seeds": seeds}
-                        folder = name if policy == "combined" else f"{policy}-{name}"
-                        point["directory"] = f"{campaign}/{backend}/{folder}/{count}"
-                        requests.append(point)
+                for count in paths:
+                    requests.append({"campaign": campaign, "backend": backend, "label": name, "paths": count,
+                                     "seeds": seeds, "directory": f"{campaign}/{backend}/{name}/{count}"})
         if reference_seeds:
             for count in reference_paths or [max(paths)]:
                 requests.append({"campaign": campaign, "backend": "cpu", "label": "float64:reference",
                                  "paths": count, "seeds": reference_seeds,
                                  "directory": f"{campaign}/cpu/independent-reference/{count}"})
     for point in requests:
-        point.update(gemm=gemm, expected_gpu=expected_gpu)
+        point.update(gemm=gemm, expected_gpu=expected_gpu, batch_size=batch_size)
     atomic_json(directory / "manifest.json", {"schema_version": 1, "requests": requests})
     for point in requests:
         destination = directory / point["directory"]
+        reason = unsupported(point["backend"], point["label"])
+        if reason:
+            atomic_json(destination / "result.json", {**point, "status": "unsupported", "reason": reason})
+            continue
         print(f"Measuring {point['directory']}", flush=True)
         command = [sys.executable, "-m", "benchmarks.comparison", "--worker", json.dumps(point),
                    "--out", str(destination)]
@@ -253,7 +266,8 @@ def write_report(directory, points, rtol=1e-4, atol=1e-8):
 def markdown(data):
     lines = ["# Precision comparison", "",
              "Local measurements only. Native/emulated labels describe dispatch, not verified hardware use.",
-             "Scenario PV = arithmetic-consistent base anchor + stored P&L. Fixed stages retain A-10.",
+             "Scenario PV = arithmetic-consistent base anchor + stored P&L. Every row but float64 is float32 throughout, "
+             "pricing's matrix products in the named format.",
              "Times include CPU scenario generation, host preparation, calibration, transfers, reductions and required host outputs.",
              "Cold excludes process startup/imports; compile is backend compilation within cold, not an additive cost.",
              "Snapshot compression and report IO are outside the clock. Peak is allocator high-water per device across all seeds; host RSS unavailable.",
@@ -295,12 +309,15 @@ def markdown(data):
               "Its mean and empirical SE per figure are in comparison.json; nominal confidence bounds are unavailable.",
               "Reference seed independence and convergence are recorded per campaign in comparison.json. Without separate reference seeds errors are dependent.",
               "Finite-reference uncertainty remains empirical; convergence diagnostics are not confidence bounds. Interpolation never extrapolates.",
-              "With independent references, speedups are withheld unless reference empirical SE is <=10% of the target error.",
+              "With independent references, a target is resolved where the reference's empirical SE is <=10% of it; the others are "
+              "shown too, marked no.",
               "Fixed entries are excluded by the existing timing estimator; matched errors above still check them.", "",
-              "| Workload / case / figure | CPU FP64 paths | Candidate paths | Whole-job speedup |", "|---|---:|---:|---:|"]
+              "| Workload / case / figure | CPU FP64 paths | Candidate paths | Whole-job speedup | Reference resolves it |",
+              "|---|---:|---:|---:|---|"]
     for r in data["equal_accuracy"]:
         lines.append(f"| {r['campaign']} / {r['case']} / {r['figure']} | {r['float64_paths']} | "
-                     f"{r['paths'] if r['paths'] is not None else 'not reached'} | {r['speedup']} |")
+                     f"{r['paths'] if r['paths'] is not None else 'not reached'} | {r['speedup']} | "
+                     f"{ {True: 'yes', False: 'no', None: 'no independent reference'}[r['reference_resolved']]} |")
     lines += ["", "Exact settings, versions, process flags, source digests, raw per-seed timings, errors and warnings: [comparison.json](comparison.json).",
               "Reproduce with the source checkout identified by the digests and each collection's manifest.json.", ""]
     return "\n".join(lines)
@@ -318,16 +335,21 @@ def main(argv=None):
     parser.add_argument("--merge", type=Path, nargs="+", help="join existing collections; no engine execution")
     parser.add_argument("--paths", type=int, nargs="+", default=[128, 512])
     parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=list(BACKENDS))
+    parser.add_argument("--backends", nargs="+", choices=(ORE, *BACKENDS),
+                        help="devices, and ore for the ORE baseline of the API comparison (default: all)")
     parser.add_argument("--formats", nargs="+", choices=FORMATS, default=list(FORMATS))
-    parser.add_argument("--policies", nargs="+", choices=POLICIES, default=["combined"],
-                        help="vary pricing storage/compute together or independently")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE,
+                        help="scenarios revalued in one call, fewer where an option's memory budget holds fewer "
+                             "(default %(default)s)")
+    parser.add_argument("--ore-threads", type=int, default=os.cpu_count(),
+                        help="ORE's own threads, over which it splits the trades (default: every logical CPU, %(default)s)")
     parser.add_argument("--reference-seeds", type=int, nargs="+", help="disjoint CPU FP64 reference seeds")
     parser.add_argument("--reference-paths", type=int, nargs="+", help="reference convergence counts (default: largest count)")
     parser.add_argument("--gemm", choices=("auto", "default", "cublas"), default="auto",
                         help="auto preserves the inherited emitter for every format; explicit routes override it")
     parser.add_argument("--expected-gpu", help="required GPU model substring, e.g. H100")
-    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(SMOKE_WORKLOADS),
+                        help="default: the two small workloads")
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-8)
@@ -337,13 +359,18 @@ def main(argv=None):
         return worker(json.loads(args.worker), args.out)
     args.out = args.out or default_out("comparison")
     import math
-    if (len(set(args.seeds)) != len(args.seeds) or len(args.seeds) < 3 or min(args.seeds) < 0
+    api = args.transport == "api"
+    args.backends = args.backends or ([ORE] if api else []) + list(BACKENDS)
+    if ORE in args.backends and not api:
+        parser.error("the ORE baseline belongs to the API comparison; --transport direct compares the engine with itself")
+    # The direct study measures sampling error over the seeds; the API comparison matches each seed with ORE's.
+    if (len(set(args.seeds)) != len(args.seeds) or len(args.seeds) < (1 if api else 3) or min(args.seeds) < 0
             or len(set(args.paths)) != len(args.paths) or any(n < 128 or n & (n - 1) for n in args.paths)):
-        parser.error("use at least three distinct non-negative seeds and distinct power-of-two counts >= 128 "
-                     "(ES at 99% needs at least one tail observation)")
+        parser.error("use distinct non-negative seeds, at least three with --transport direct, and distinct "
+                     "power-of-two counts >= 128 (ES at 99% needs at least one tail observation)")
     if any(not math.isfinite(v) or v < 0 for v in (args.rtol, args.atol)) or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("tolerances must be finite/non-negative and timeout finite/positive")
-    for items in (args.backends, args.formats, args.workloads, args.policies):
+    for items in (args.backends, args.formats, args.workloads):
         if len(items) != len(set(items)):
             parser.error("duplicate matrix selections")
     if args.reference_paths and not args.reference_seeds:
@@ -358,8 +385,8 @@ def main(argv=None):
     if args.reference_paths and (len(set(args.reference_paths)) != len(args.reference_paths)
             or any(n < 128 or n & (n - 1) for n in args.reference_paths)):
         parser.error("reference counts must be distinct powers of two >= 128")
-    if args.repeats < 1:
-        parser.error("--repeats must be positive")
+    if min(args.repeats, args.batch_size, args.ore_threads) < 1:
+        parser.error("--repeats, --batch-size and --ore-threads must be positive")
     if args.transport == "api":
         if args.reference_seeds or args.reference_paths:
             parser.error("independent precision references require --transport direct; API mode compares matched ORE outputs")
@@ -367,8 +394,8 @@ def main(argv=None):
         return run(args)
     if not args.merge:
         collect(args.out, sorted(args.paths), args.seeds, args.backends, args.formats, args.workloads, args.timeout,
-                args.rtol, args.atol, args.policies, args.reference_seeds, args.reference_paths,
-                args.gemm, args.expected_gpu)
+                args.rtol, args.atol, args.reference_seeds, args.reference_paths,
+                args.gemm, args.expected_gpu, args.batch_size)
     points = load_points(args.merge or [args.out])
     data = write_report(args.out, points, args.rtol, args.atol)
     print(f"Comparison report: {args.out / 'report.md'}", flush=True)

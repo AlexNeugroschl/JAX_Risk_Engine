@@ -30,7 +30,8 @@ JSON object per line.
 ## How it works
 
 **Market** ([market.py](market.py)). Each curve is a Svensson curve plus three principal
-components (level, slope, curvature). The components and the FX rates revert to their anchor, with
+components (level, slope, curvature), given at whole days up to 60 years, past the last payment of
+any trade, so that ORE reads exactly the curve the engine does. The components and the FX rates revert to their anchor, with
 the volatility, correlations, volatility clustering (GARCH) and fat tails (Student t) of eleven
 years of real daily curves. Every market is checked: forwards within bounds, and swaption variance
 rising with expiry.
@@ -44,6 +45,13 @@ off-market, with the fixings its current coupons need.
 
 **Request** ([request.py](request.py)). Only the configuration the requested analytics read (the
 engine refuses the rest), checked by the engine's own validation.
+
+**Checked against ORE.** A USD book, every trade type included, runs through ORE's historical VaR as it is
+written, with one setting changed: ORE's optimizer can stop just short of its 1e-4 calibration
+tolerance on an option far from the money and refuse the run, so the comparison sets
+`bootstrap_tolerance` to 1e-3 in `config.pricing` for both
+(`tests/test_dataset.py::test_ore_prices_a_generated_book_as_the_engine_does`). Books in several
+currencies are beyond the ORE test tooling today.
 
 ## What is real and what is assumed
 
@@ -62,6 +70,10 @@ engine refuses the rest), checked by the engine's own validation.
 
 - **No volatility smile.** The engine reads one at-the-money volatility whatever the strike, so
   there is nowhere to put a strike dimension.
+- **One calibration swap index per style.** The engine's Bermudan (or American) engine takes one swap
+  index for every currency (I-132). A book whose options share an index, such as a USD book, gets that
+  index, as ORE would use it; one with options in EUR (6 months) and another currency (12 months)
+  keeps the engine's default, 6 months.
 - **Conventions are the engine's.** Accrual is ACT/365, and compounded overnight swaps are booked
   on a 12-month index.
 - **Curve moves outside GBP are government-bond moves**; no free daily swap-curve history exists.

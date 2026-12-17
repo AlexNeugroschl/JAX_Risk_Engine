@@ -34,8 +34,11 @@ from dataset.curves import Curve, svensson
 from engine.instruments.schedules import SWAP_CALENDAR
 from engine.market_data.market import index_name
 
-#: The curves' pillar times (years) and the reset tenors (months) of the index curves.
-PILLARS = (0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 40.0)
+#: The curves' pillar times (years) and the reset tenors (months) of the index curves. A pillar is a
+#: date, so a whole number of days: ORE quotes a curve by date, and takes the same curve. The last lies
+#: past every trade's last payment (about 50 years), where ORE's simulation market and today's market
+#: continue a curve by different rules.
+PILLARS = (0.0, 91 / 365, 182 / 365, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0)
 INDEX_TENORS = (1, 3, 6, 12)
 STATES = ("base", "random")
 #: A simulated forward rate outside these bounds is no plausible market.

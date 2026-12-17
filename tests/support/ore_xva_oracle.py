@@ -50,7 +50,7 @@ from engine.market_simulation.config import CamConfig, LgmConfig
 from engine.models.lgm import H as lgm_H, Sigma
 from engine.pricing.config import PricingConfig
 from tests.support.ore_inputs import (
-    CCY, DISCOUNT_INDEX, NETTING_SET, index_name, netting_xml, portfolio_inputs, report_columns, sim_market_xml,
+    CCY, DISCOUNT_INDEX, NETTING_SET, netting_xml, portfolio_inputs, report_columns, sim_market_xml,
 )
 
 #: ORE's exposure report columns the oracle returns, each from t=0.
@@ -159,7 +159,7 @@ def ore_xva_run(market: Market, trades: Sequence, simulation: CamConfig, pricing
     fails to build."""
     _require_supported(simulation)
     lgm = simulation.ir[CCY]
-    run = portfolio_inputs(market, trades, pricing, "the XVA oracle", index_name(lgm.swap_index.index_tenor_months),
+    run = portfolio_inputs(market, trades, pricing, "the XVA oracle", lgm.swap_index.index_tenor_months,
                            lgm.swap_index if lgm.calibrated else None)
     index, vols, engines, parameters = run.index, run.vols, run.engines, run.parameters
     sim = simulation_xml(market.asof, simulation, (index, DISCOUNT_INDEX), vols)

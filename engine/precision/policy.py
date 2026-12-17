@@ -261,6 +261,14 @@ class Precision:
         for name in OVERRIDES:
             yield from getattr(self, name).values()
 
+    @property
+    def names_float64(self) -> bool:
+        """Whether any setting names float64: a stage or an override, an internal role, or the paired
+        sample, which is run at float64."""
+        return (any("float64" in (s.storage, s.compute, s.accumulate) for s in self._stages())
+                or any(getattr(self.internal, role.name) == "float64" for role in fields(self.internal))
+                or self.paired_fraction > 0.0)
+
     @classmethod
     def throughout(cls, name: str, *, execution: ExecutionPolicy = ExecutionPolicy(),
                    product: ProductOptions = ProductOptions()) -> "Precision":

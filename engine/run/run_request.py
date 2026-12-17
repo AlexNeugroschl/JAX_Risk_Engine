@@ -59,7 +59,7 @@ from engine.market_simulation.config import (
     DEFAULT_CURVE_TENORS, CamConfig, IrModelConfig, LgmConfig, Volatility,
 )
 from engine.market_simulation.sharding import whole_on_every_host
-from engine.precision import ExecutionPolicy, Precision, StagePrecision, require_precision, strict_promotion
+from engine.precision import ExecutionPolicy, Precision, StagePrecision, require_precision, run_formats
 from engine.pricing.config import PricingConfig
 from engine.pricing.cube import DEFAULT_REPORTING_CURRENCY, require_unique_ids
 from engine.risk.market import MarketRiskRequest, MarketRiskResult
@@ -267,11 +267,12 @@ def run(request: RunRequest) -> RunResult:
     for NaN and infinite values (`config.checks`, `engine.run.checks`): by default a run with any
     raises `NonFiniteResultError`.
 
-    The whole job runs under JAX's strict promotion, in this thread only
-    (`engine.precision.enforcement`, I-130): an operation that would change a value's format by
-    implicit promotion raises `ImplicitPromotionError`, naming it and its source line, instead of
-    computing outside the formats `config.precision` names. The caller's own mode is unchanged."""
-    with strict_promotion():
+    The whole job computes only in the formats `config.precision` names
+    (`engine.precision.enforcement`, I-130), by JAX settings of this thread alone; the caller's own
+    are unchanged. An operation that would change a value's format by implicit promotion raises
+    `ImplicitPromotionError`, naming it and its source line; and when no setting names float64,
+    64-bit mode is off, so none can exist."""
+    with run_formats(request.config.precision):
         return _run(request)
 
 

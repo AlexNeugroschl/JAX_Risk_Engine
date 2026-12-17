@@ -56,19 +56,7 @@ from engine.pricing.european import EuropeanTerms, european_terms
 from engine.pricing.legs import (
     PathFixings, PathSchedule, date_arithmetic, discount_deviations, discount_from, on_every_date,
 )
-from engine.solvers.roots import Steps, implicit_root
-
-
-#: Steps of x* (`engine.solvers.roots`): Bisection's are the count before Newton (A-21),
-#: Newton's measured (2026-10-07): x* from 0 reaches its rounding in 5 steps for the shared
-#: European struck from 0% to 15%, payer and receiver, today and on 256 LGM paths under two
-#: Hull-White models (the NPV then within 6e-16 of the nominal of Bisection's), and in 24 for
-#: the hardest strike the formula still resolves, -99% (its coupons cancel the nominal, and the
-#: coupon bond is not monotone across the window, so Newton bisects its way in; scanned from
-#: -99% to 200%, tenors 2Y to 30Y; tests/test_root_solvers.py, tests/test_jamshidian.py). A
-#: trade's strike is unbounded, unlike a helper's, so the count covers the hardest case, with
-#: two steps of margin.
-X_STAR_STEPS = Steps(bisection=100, newton=26)
+from engine.solvers.roots import implicit_root
 
 #: x*'s starting window, widened when it does not hold the root.
 X_STAR_WINDOW = 2.0
@@ -134,7 +122,7 @@ def jamshidian_on_discounts(terms: EuropeanTerms, model: JamshidianEngineConfig,
 
     ratio = p_bond / p_start[..., None]
     x_star = implicit_root(coupon_bond, ratio, jnp.zeros(p_start.shape, dtype=dtype), solver=model.solver,
-                           steps=X_STAR_STEPS, increasing=False, window=X_STAR_WINDOW)
+                           increasing=False, window=X_STAR_WINDOW)
     strikes = forward_bonds(x_star, ratio)
     option = bond_put if legs.payer else bond_call
     std_dev = jnp.abs(dH) * jnp.sqrt(zeta)

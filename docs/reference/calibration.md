@@ -157,7 +157,24 @@ coupon's difference from its discount-curve amount moved onto the fixed coupons 
 the exercise boundary y\* the root of `yStarHelper`. `AnalyticLgmSwaptionEngine` has no Python
 constructor, so it is checked through the end-to-end NPV: a Bermudan calibrated to its basket and
 priced on the grid equals ORE's `LGMGridSwaptionEngineBuilder` with `Calibration=Bootstrap`, where
-any error in the model value would move the calibrated volatility and the price.
+any error in the model value would move the calibrated volatility and the price. The formula is
+also checked term by term against ORE's written out (`test_the_model_value_is_ores_sum`).
+
+**The sum without its cancellation.** ORE adds the swap's flows, each times its discount factor and a
+normal probability `Φ(w(y* + ΔH_j ζ)/√ζ)`: terms of the notional's size that cancel down to the
+option's value. In float32 that leaves the rounding of 1, about 6e-8, which is a tenth of a percent
+of a helper worth a few millionths of the notional: calibrations the solver had fitted missed the
+1e-4 [acceptance](#acceptance). The engine takes `Φ(w y*/√ζ)` out of every term,
+
+```
+Σ_j a_j P(T_j) [Φ(y*/√ζ + ΔH_j √ζ) − Φ(y*/√ζ)]  +  w Φ(w y*/√ζ) · (value of the swap)
+```
+
+which is the same sum, the swap's value being 0 for a helper at the money. The bracket is computed as
+an increment (`engine.models.normal.cdf_increment`), to the relative precision of its format however
+small it is. float64 moves by rounding; in float32 the error falls from 1.1e-3 of a cheap helper's
+price to below 1e-4, and ORE's acceptance needs no exception. It is the difference form every kernel of the engine is written
+in (decision A-16): one formula at every precision.
 
 ### Monotonicity
 
@@ -180,58 +197,47 @@ helper's exercise boundary y\*, and the Jamshidian European engine's x\*.
 | `LgmConfig.solver`, `HullWhiteConfig.solver` (`models.ir.<ccy>.solver`) | the CAM's calibration | `"Newton"` |
 | `JamshidianEngineConfig.solver` (`pricing.jamshidian.solver`) | x\* | `"Newton"` |
 
-Two solvers, both a fixed number of steps on every backend (a data-dependent stop would make
-a GPU report to the host each step; a fixed count is one loop on the device):
+Two solvers:
 
-- **`"Newton"`**, a safeguarded Newton method: each step evaluates the function and its
-  derivative (`jax.jvp`), narrows the bracket to the side of the root the function's sign
-  shows, and takes the Newton step where it stays inside the bracket, a bisection step where
-  it would leave it (a zero or non-finite derivative included), so it is never less robust
-  than bisection. Where the slope has the sign monotony gives it, the side of the root is the
-  Newton step's direction (the residual's sign, when the residual is computed once; XLA may
-  compute it twice, rounded differently, and the step then fall just outside a bracket moved
-  by the other rounding: seen in float32 on 128 paths, where a bucket's volatility ended 74%
-  off), so a root once found is kept to its rounding however many steps follow. Where it is not monotone across the bracket (a Jamshidian European struck far below
-  the money: its coupons and its nominal cancel), Newton can step against the bracket and
-  falls back to bisecting, which its count covers. `rtsafe`'s second safeguard (bisect unless
-  a step halves an earlier one) is not used: it suits a loop that stops at a tolerance, and at
-  a fixed count the root's own rounding-level steps, which need not halve, would set off
-  bisection steps across a bracket still wide on one side (tried: a bucket's volatility
-  halved). A bucket starts at its helper's market normal volatility, close to the bucket's in
-  level and never at an edge of the bracket (the bucket before it can sit at the floor, where
-  the slope vanishes and Newton would spend its steps bisecting); each y\* starts from 0, near
-  which a helper's lies (it is struck within 3 ATM standard deviations), not from the y\* of
-  the previous evaluation, which can sit far up the boundary's steep side (tried: in float32
-  on a path, a helper's model value ended 2% off its market value). Steps: 7 per bucket, 5 per y\*, 26 per
-  Jamshidian x\*.
-- **`"Bisection"`**, the reference: the engine's halvings before 2.5 (60 per bucket, 100 per
-  y\* and x\*), reproducing its numbers bit for bit. It keeps one path date per calibration
-  call: under Newton a Bermudan's/American's path dates of one basket shape are calibrated in
-  one call over dates and paths, which a bisection cannot share bit for bit (XLA vectorizes
-  another shape, and the bisection's last comparisons move with the residual's last bit; the
-  roots move within their resolution, 1.7e-13).
+- **`"Newton"`**, Newton's method safeguarded by bisection (`rtsafe`, Numerical Recipes section 9.4).
+  Each step evaluates the function and its derivative (`jax.jvp`) and narrows the bracket to the
+  side of the root the function's sign shows. It takes the Newton step where that stays inside the
+  bracket and at least halves the step before last, and a bisection step otherwise (a zero or
+  non-finite derivative included), so it always converges. It **stops when every root of the batch
+  has converged**: a Newton step of size d leaves an error of order d², so a root is at its rounding
+  after a step of ε^(2/3) of its size (4e-11 in float64, 2e-5 in float32). A root that has converged
+  is left alone while others go on. At most 100 steps (`MAX_STEPS`).
 
-Newton's counts are measured (2026-10-07, the shared sloped market today and on 256 LGM and
-Hull-White paths, and the shared European struck from 0% to 15%): a bucket reaches the
-rounding of its residual in 5 steps, a y\* from 0 in 3, Jamshidian's x\* in 5 (in 24 for a
-strike of -99%, where its coupons cancel the nominal and the coupon bond is not monotone across
-the window), and each count keeps two steps of margin, which `tests/test_root_solvers.py` checks (two
-steps fewer give the same roots, one step does not). Both solvers reach the same root: on those
-markets a bucket's volatility under one equals the other's to 7e-13 and a Jamshidian NPV to
-3e-16 of its nominal (a root is resolvable only to its residual's rounding over its slope), and
-both reprice every helper to its rounding (at worst 7.5e-12 of the market value, a helper far
-out of the money on a path).
+  A bucket starts at its helper's market normal volatility, close to the bucket's in level and never
+  at an edge of the bracket (the bucket before it can sit at the floor, where the slope vanishes);
+  each y\* starts from 0, near which a helper's lies (it is struck within 3 ATM standard deviations).
+- **`"Bisection"`**, the reference: 100 halvings of the bracket, whatever the problem.
+
+**Why not a fixed number of steps.** Until 2026-12-17 Newton ran 7 steps per bucket and 5 per y\*,
+counts measured on one market, because a GPU reports to the host at each step of a loop that stops on
+its data. How many steps a root needs depends on the market and the trade: on generated markets, 8 of
+960 calibrations of options with long underlyings were refused though Bisection fitted them (I-131).
+Five needed more steps. The other three, struck at a negative rate, failed whatever the count: `yStarHelper`'s
+exponentials overflowed at the top of the volatility bracket, where a negative coupon against the notional is infinity
+minus infinity, so a bucket well inside the bracket was taken for one beyond it. `yStarHelper` is
+now evaluated over its largest exponential, which moves neither the root nor a Newton step. All 960
+fit, in float64 to 7e-15 and in float32 to 4e-6, at the old counts' speed on a CPU. The loop's cost on a GPU is not measured yet.
+
+Both solvers reach the same root: on the parity markets a bucket's volatility under one equals the
+other's to 4e-12 (a root is resolvable only to its residual's rounding over its slope), and both
+reprice every helper to its rounding. A Jamshidian NPV agrees to 1e-14 of its nominal at strikes
+from 1% to 8%; where a strike far below zero makes the coupons cancel the nominal, one unit in the last place of x\* moves the
+price by up to 2e-11 of the nominal.
 
 **Against ORE.** ORE solves the same equations — each bucket's model value equals its market
 value; `yStarHelper(y*) = 0` — with Levenberg-Marquardt to
 `EndCriteria(1000, 500, 1e-8, 1e-8, 1e-8)` per bucket (`irmodelbuilder.cpp`) and Brent at
-accuracy 1e-6 for y\* (`analyticlgmswaptionengine.cpp`). Both of the engine's solvers go to
+accuracy 1e-6 for y\* (`analyticlgmswaptionengine.cpp`), each to convergence. Both of the engine's solvers go to
 float64 rounding, so the gap to ORE is ORE's stopping error, which is why calibrated
 Bermudans agree with ORE to about 4e-11, under either solver. ORE's algorithms are not offered:
 their per-element branching does not batch over paths.
 
-**Brackets.** A bucket's bracket is fixed: a volatility beyond it ends at the edge (Newton
-returns the edge itself) and is flagged (`hit_ceiling`), a miss of the calibration (below).
+**Brackets.** A bucket's bracket is fixed: a volatility beyond it ends at the edge and is flagged (`hit_ceiling`), a miss of the calibration (below).
 An exercise boundary has none: its starting window (`[-1, 1]` for y\*, `[-2, 2]` for x\*) is
 widened side by side to 2, 8, 128, 32768, 2^31 or 2^63 times itself, the first that holds the
 sign change, all candidates evaluated at once (one vectorized evaluation, not a loop).
@@ -341,7 +347,8 @@ which was checked on 2026-10-07 against ORE's own `CrossAssetModelBuilder` throu
 
 - `tests/test_ore_lgm_calibration.py` — against ORE: the helpers' market values against
   QuantLib's `SwaptionHelper.marketValue()` (tenor- and date-based helpers, ATM and deal
-  strikes, a sloped two-curve market); the bootstrap reprices every helper; end to end, a
+  strikes, a sloped two-curve market); the model values against ORE's sum written out, and a cheap
+  helper's digits in float32; the bootstrap reprices every helper; end to end, a
   Bermudan calibrated to its co-terminal basket and priced on the grid equals ORE's
   `LGMGridSwaptionEngineBuilder` with `Calibration=Bootstrap` (`CoterminalATM` and
   `CoterminalDealStrike`, a strike far enough out that the fallback rule moves it); batched
@@ -351,9 +358,12 @@ which was checked on 2026-10-07 against ORE's own `CrossAssetModelBuilder` throu
 - `tests/test_cam.py`, `tests/test_hull_white_model.py::TestCalibration` — the cross-asset
   model's calibration, the Hull-White model's by matching zeta bucket by bucket.
 - `tests/test_root_solvers.py` — the solver (2026-10-07): both solvers on known roots,
-  brackets, widening, Newton's fallback, the implicit derivatives (first and second); on the
-  parity markets every root under Newton equal to Bisection's and at rounding, with two
-  steps of margin; the setting and its API fields; the path dates batched.
+  brackets, widening, Newton's fallback and its stop, the implicit derivatives (first and
+  second); on the parity markets every root under Newton equal to Bisection's and at rounding;
+  options on a 30-year swap at low and negative rates, in float64 and float32 (I-131); the setting
+  and its API fields.
+- `tests/test_normal_distribution.py` — the increment of the normal distribution function keeps
+  its relative precision, against a 50-digit series.
 - `tests/test_greeks_bermudan.py::TestBermudanVega` — Vega through the calibration matches a
   literal finite-difference recalibration (see
   [Delta, Gamma, and Theta](../risk/greeks.md#vega-bermudanamerican-only)).

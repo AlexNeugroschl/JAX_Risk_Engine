@@ -13,20 +13,81 @@ From the pinned environment, with the API and development dependencies installed
 
 ```powershell
 .venv/Scripts/python.exe -m benchmarks.comparison --out output/comparison/api `
-  --backends cpu --formats float64 float32 --paths 128 512 --repeats 3
+  --backends ore cpu --formats float64 float32 --paths 128 512 --repeats 3
 ```
 
-Add `gpu` to `--backends` on a GPU host, optionally with `--expected-gpu H100`.
-The ORE CPU baseline is included once per workload/count automatically. The existing
-single-swap and five-trade portfolio definitions are reused, including their fixed-LGM
-Bermudan and coarse pricing grid. Results do not qualify other products/settings.
+### What is compared
+
+**Devices** (`--backends`): `ore`, the ORE baseline on a CPU, its trades split over ORE's own threads
+(`--ore-threads`, every logical CPU by default; the same numbers as on one), and the engine on `cpu`, `gpu` (optionally
+`--expected-gpu H100`) and `tpu`. All by default; a device the machine does not have is reported
+unmeasured.
+
+**Precision** (`--formats`). `float64` is the engine's reference run, on a CPU or a GPU; a TPU has no
+float64 and its row says so. Every other row is float32 throughout, with the matrix products of
+pricing in the named format: `float32`, `bfloat16_3x` (three passes), `bfloat16`, `float16`,
+`float8_e4m3fn`, `float8_e5m2`. Each is one pass per product, with FP16 and FP8 operands scaled into
+range by powers of two (`ProductOptions.single`). Nothing in these rows names float64, so the same
+arithmetic is asked of every device, and such a run turns JAX's 64-bit mode off: none can slip in
+(I-130). The report says whether the device ran a format natively or emulated it; an
+emulated row is accuracy evidence, never speed evidence.
+
+**Workloads** (`--workloads`):
+
+| Name | Trades | Options |
+|---|---|---|
+| `comparison_single` | One payer swap | — |
+| `comparison_portfolio` | Two swaps, a European, a Bermudan and a bond | Fixed LGM, coarse grid |
+| `american_swaptions` | 100 American swaptions in USD, 1 month to 20 years to the first exercise, on swaps of 2 to 30 years | Recalibrated in every scenario, ORE's default grid |
+
+The first two are the default, a smoke test. `american_swaptions` is the workload to time. Its book is
+kept in [data/american_swaptions.json.gz](data/american_swaptions.json.gz), so that every machine and
+every later version prices the same trades. The [dataset generator](../dataset/README.md) wrote it:
+
+```bash
+python -m dataset build --mix american=100 --currencies USD --analytics market_risk
+```
+
+Its scenarios are 10-day Monte Carlo moves with the covariance of the book's own 500-day history, so
+any count and any number of seeds can be drawn. Its calibration tolerance is 1e-3 for ORE and the
+engine alike: the engine fits every basket to rounding, but ORE's optimizer stops up to a few 1e-4
+short on a nearly worthless swaption, and at 1e-4 ORE then refuses the whole run.
+
+**Batch size** (`--batch-size`, 4,096 by default, a run's own default being 256): the scenarios
+revalued in one call. Each call has a fixed launch cost on an accelerator. An option takes fewer
+where its memory budget, an eighth of the device's memory, holds fewer.
+
+### The ORE baseline, measured once
+
+On `american_swaptions` ORE takes 0.1 to 0.45 s a trade and scenario on one
+thread: 128 scenarios took 527 s on 24 threads (2026-12-17, other work running), so about
+2.5 hours for 2,048 and most of a day for 16,384. Its result depends on the request and on ORE, not on the
+engine's version, so measure it once and join every later engine collection to it:
+
+```bash
+python -m benchmarks.comparison --workloads american_swaptions --paths 2048 --seeds 1 --repeats 1 \
+  --backends ore --timeout 43200 --out output/comparison/ore-american
+python -m benchmarks.comparison --workloads american_swaptions --paths 2048 --seeds 1 \
+  --backends gpu --expected-gpu H100 --out output/comparison/h100-american
+python -m benchmarks.comparison --merge output/comparison/ore-american output/comparison/h100-american \
+  --out output/comparison/american
+```
+
+The join requires the same requests and the same ORE version, and that all the engine's points come
+from one source tree. For 16,384 scenarios, use the engine's own float64 run as the reference
+(`--transport direct`) once it matches ORE at 2,048.
+
+Leave `american_swaptions` on the engine's CPU to accuracy checks: 128 scenarios in float64 took 27
+minutes (the same day, not a controlled timing), since every scenario builds its own rollback on ORE's
+301-point grid.
 
 Each implementation/device/format/count gets a fresh API and worker, an isolated queue,
-and its own logs. Startup and device discovery finish before measurement. The **first
+and its own logs. Startup and device discovery finish before measurement. The engine's **first
 job** includes request validation, queueing, lazy job initialization/compilation, pricing,
 aggregation and result serialization/retrieval. **Repeats** submit new jobs on that same
 worker: `--repeats` per seed, with no idempotency cache or extra warm-up valuation.
-The default seeds are 1/2/3. First-job time is not a process-startup measurement.
+The default seeds are 1/2/3; one is enough to match ORE, three are needed for Basel's sampling-error
+rule. First-job time is not a process-startup measurement. ORE compiles nothing, so it has repeats only.
 
 `--output artifact` is the default; downloads and hash verification are timed.
 `--output inline` instead includes numerical results in the JSON response. Both sides
@@ -52,12 +113,22 @@ The ES definition therefore matches the JAX engine's `RiskStatistics` convention
 JAX additionally computes its normal uncertainty diagnostics; the ORE adapter does not.
 Only the common base/scenario PV, trade/portfolio P&L and VaR/ES outputs are compared.
 
-`report.md` and `comparison.json` show first-job time, median/min/max repeat times,
-hardware/library metadata, job ids, failures, and numerical checks against ORE on every
-sample. Speedup is median ORE API time divided by median candidate API time at the same
-count, and is withheld if outputs fail or cannot be compared. Low-precision failures are
-retained with their timings. These speedups are not equal-accuracy estimates or ORE GPU
-comparisons. Service logs and partial measurements survive failures.
+### Reading the report
+
+`report.md` and `comparison.json` show, for every point, the first-job time, the repeats' median, the
+speedup over ORE, and the accuracy beside it. **Nothing is withheld for being inaccurate**:
+
+- **VaR/ES error** and **P&L error**: the largest over seeds and figures (and scenarios), relative to ORE.
+- **Matches ORE**: every output within `--rtol` (1e-4) and `--atol`. A `float64` run must; the command
+  exits 1 when one does not.
+- **Basel** (decision A-11), the standard for the lower precisions: the P&L attribution test
+  green against ORE at every seed, and the VaR and ES errors at most 1% of the figures' own sampling
+  error, which needs three seeds.
+
+Speedup is the median ORE API time divided by the median candidate API time at the same scenario
+count. It is not an equal-accuracy estimate or an ORE GPU comparison. A point has none only when it failed, or when its inputs
+differ from ORE's. Hardware and library metadata, job ids, compile counts, failures, service logs
+and partial measurements are kept.
 
 Merge API collections without rerunning them:
 
@@ -73,11 +144,10 @@ remain available with **`--transport direct`**. API and direct collections canno
 mixed. Independent reference seeds and equal-accuracy interpolation belong to direct
 mode; the API report compares matched outputs with ORE instead.
 
-The comparison includes FP16. `--policies combined compute storage` separates product and
-storage errors; the default remains `combined` for bounded comparisons. Supported GPU formats
-request native arithmetic by default. `--gemm auto` preserves the inherited emitter for every
-format. Use `--gemm default` and `--gemm cublas` for explicit emitter comparisons; process
-flags remain in the evidence. No format silently selects a different emitter.
+The formats and workloads are the API comparison's. Supported GPU formats request native arithmetic
+by default. `--gemm auto` preserves the inherited emitter for every format. Use `--gemm default` and
+`--gemm cublas` for explicit emitter comparisons; process flags remain in the evidence. No format
+silently selects a different emitter.
 `--expected-gpu H100` refuses a different GPU model.
 
 Independent reference seeds can be collected alongside matched-path references:
@@ -85,15 +155,15 @@ Independent reference seeds can be collected alongside matched-path references:
 ```bash
 python -m benchmarks.comparison --transport direct --out output/comparison/h100 --backends cpu gpu \
   --expected-gpu H100 --formats float64 float32 float16 float8_e4m3fn float8_e5m2 \
-  --policies combined compute storage --paths 16384 65536 262144 \
+  --paths 16384 65536 262144 \
   --seeds 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
   --reference-seeds 1001 1002 1003 1004 1005 1006 1007 1008 \
   --reference-paths 262144 1048576
 ```
 
-Reference means, empirical SEs and count-to-count changes are retained. An independent
-reference's empirical SE must be at most 10% of the target error before a speedup is
-reported. Increase reference counts/seeds until it resolves the comparison; a finite
+Reference means, empirical SEs and count-to-count changes are retained. Where an independent
+reference's empirical SE is more than 10% of the target error, the speedup is shown and marked as
+not resolved by the reference. Increase reference counts/seeds until it is; a finite
 reference and an empirical SE do not supply a nominal confidence bound.
 
 ## H100 native qualification
@@ -255,8 +325,7 @@ Run from the checkout with the pinned environment in `constraints.txt`:
 ```
 
 The defaults are a smoke study: 128 and 512 scenarios, seeds 1, 2 and 3, the single swap
-and existing five-trade market-risk portfolio, CPU/GPU/TPU, FP64/FP32/FP16/BF16 and both FP8
-formats. Every requested point appears in the report, including unavailable devices,
+and the five-trade market-risk portfolio, CPU/GPU/TPU, and every format. Every requested point appears in the report, including unavailable devices,
 timeouts, compilation failures and formats that miss the numerical tolerance. Use a new,
 empty output directory for each collection. Never run competing jobs when measuring speed.
 
@@ -287,16 +356,14 @@ Every worker explicitly selects its requested device, verifies the devices holdi
 outputs, and refuses disabled JIT. An inherited `JAX_DEFAULT_DEVICE` cannot substitute CPU
 execution for an accelerator point.
 
-The workloads reuse `tests.support.precision_campaigns.market_risk`: a payer swap alone,
+The small workloads reuse `tests.support.precision_campaigns.market_risk`: a payer swap alone,
 or payer/receiver swaps, a European, a fixed-LGM Bermudan and a bond on the sloped USD
 two-curve market. The Bermudan uses the existing measured coarse grid (8 points per
-standard deviation, 3 deviations). These are synthetic research inputs. This bounded
-workload does not establish accuracy for calibrated-scenario options or other settings.
-`--formats` selects the formats; `--policies combined` changes pricing compute and storage together, while `compute` and `storage` isolate them; shock generation and storage
-stay FP64. The market-risk simulation has no adjustable matrix product. Today’s PV,
-calibration, Greeks and final reductions retain the engine’s policy; the market-risk
-P&L anchor retains its existing arithmetic. Scenario PV means that anchor plus reported
-P&L, not an independent FP64 today’s PV. Greeks are not requested by this workload.
+standard deviation, 3 deviations). These are synthetic research inputs, and they do not
+establish accuracy for options recalibrated in every scenario: `american_swaptions` does that.
+Shock generation is FP64 on the CPU for every row, so each device gets the same shocks. Scenario PV
+means the P&L's anchor plus reported P&L, not an independent FP64 today's PV. Greeks are not
+requested by these workloads.
 
 ## Evidence and timing
 
@@ -334,7 +401,7 @@ against CPU FP64's mean at the largest measured count, log interpolation only wi
 measured counts, and explicit `not reached` results. The finite FP64 mean is not truth.
 Without explicit independent references, shared seeds make reference/candidate errors
 dependent. Explicit `--reference-seeds` must be disjoint; reference SE and count-to-count
-changes are retained, and unresolved equal-accuracy speedups are withheld. Neither mode
+changes are retained, and unresolved equal-accuracy speedups are marked. Neither mode
 claims validated confidence intervals. Fixed entries excluded
 by that estimator still appear in matched comparisons. A figure’s zero mean/scale can make
 relative equal-accuracy estimation unavailable; its absolute matched errors remain.

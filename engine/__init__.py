@@ -1,8 +1,9 @@
 """
 The JAX risk engine.
 
-`jax_enable_x64` is on for every engine run: each stage takes its dtype explicitly (float64 by
-default, float32 where the run configuration asks for it), which needs 64-bit types to exist.
+`jax_enable_x64` is on in every engine process: each stage takes its dtype explicitly (float64 by
+default, float32 where the run configuration asks for it), which needs 64-bit types to exist. A run
+whose settings name no float64 turns it off for itself (`engine.precision.enforcement`).
 Until 2026-10-01 this was a side effect of importing the Hull-White simulation module, which
 `engine.market_data.market` imported; it is set here, for the whole package, now that the module is gone.
 

@@ -101,11 +101,11 @@ _GPU_UNITS = {"float16": 7.0, "bfloat16": 8.0, "tensorfloat32": 8.0, "bfloat16_3
 TRITON_GEMM_OFF = "--xla_gpu_enable_triton_gemm=false"
 #: Optional process-level numerical control or compiler workaround, never set on import.
 EMULATE_PRODUCTS = "JAX_RISK_EMULATE_PRODUCTS"
-#: TPU compiler candidates. Capability/accuracy qualification does not gate requests.
-# These are compiler candidates, not a numerical or instruction qualification.
-# Unsupported algorithms/dtypes are refused by the target compiler, without fallback.
-_TPU_CANDIDATES = frozenset(("bfloat16", "bfloat16_3x", "float16", "tensorfloat32",
-                             "float8_e4m3fn", "float8_e5m2"))
+#: The formats a TPU's compiler takes, by base. It rejects float16's and TensorFloat-32's algorithms
+#: (a v6e, jax 0.10.2, October 2026), so those two are emulated there, and refused like any
+#: emulated format unless the run allows emulation. Taking a format says nothing of its accuracy or
+#: of the instructions a shape compiles to.
+_TPU_UNITS = frozenset(("bfloat16", "bfloat16_3x", "float8_e4m3fn", "float8_e5m2"))
 #: The dtype an emulated format's operands are multiplied in, by base: one that holds every value
 #: of the format exactly and whose products are exact in float32 (every FP8 value is a float16
 #: value).
@@ -136,7 +136,7 @@ def product_execution(name: str, device: Optional[jax.Device] = None, *, options
         capability = getattr(device, "compute_capability", None)
         units = _GPU_UNITS.get(fmt.base)
         return "native" if None not in (capability, units) and float(capability) >= units else "emulated"
-    if platform == "tpu" and fmt.base in _TPU_CANDIDATES:
+    if platform == "tpu" and fmt.base in _TPU_UNITS:
         return "native"
     return "emulated"
 
@@ -186,8 +186,6 @@ def product_precision(compute, device: Optional[jax.Device] = None, matrix_vecto
     if device.platform == "tpu" and product_execution(fmt.name, device, options=options) == "native":
         if fmt.base.startswith("float8"):
             return lax.Precision.DEFAULT
-        if fmt.base == "float16":
-            return lax.DotAlgorithmPreset.F16_F16_F32
         if fmt.base == "bfloat16":
             return lax.DotAlgorithmPreset.BF16_BF16_F32
     if fmt.product in _ALGORITHMS and product_execution(fmt.name, device, options=options) == "native":

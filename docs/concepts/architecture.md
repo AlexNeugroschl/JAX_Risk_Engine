@@ -84,9 +84,9 @@ JAX_Risk_Engine/
 │   ├── solvers/
 │   │   └── roots.py                      The root solver of every calibration and exercise
 │   │                                     boundary (decision A-21): safeguarded Newton (the
-│   │                                     default) or bisection (the reference), a fixed
-│   │                                     number of steps on every backend; implicit_root
-│   │                                     and elementwise_root_tangent, a root's derivative
+│   │                                     default), which stops on convergence, or
+│   │                                     bisection (the reference); implicit_root and
+│   │                                     elementwise_root_tangent, a root's derivative
 │   │                                     (a calibration's buckets' too)
 │   ├── market_data/                      Today's market
 │   │   ├── market.py                     Market, CurrencyMarket: curves per currency and
@@ -100,6 +100,8 @@ JAX_Risk_Engine/
 │   ├── models/
 │   │   ├── lgm.py                        LGM closed forms (piecewise-constant Sigma) in
 │   │   │                                 both parametrizations: H, zeta, Hull-White zeta
+│   │   ├── normal.py                     Increments of the normal distribution function, to
+│   │   │                                 their own relative precision
 │   │   ├── hull_white.py                 Bond options on the Hull-White model (the
 │   │   │                                 Jamshidian engine's building block)
 │   │   └── cam.py                        ORE's CrossAssetModel: per currency the LGM in
@@ -568,10 +570,14 @@ figure's estimate.
 
 **The x64 flag.** JAX can create 64-bit arrays only while `jax_enable_x64` is on. The setting is
 the process's default; JAX's `jax.enable_x64(...)` context changes it for the calling thread only,
-until the block ends (jax 0.10.2). `engine` turns the default on once, when imported, and no run
-changes it: a float32 computation is float32 because its arrays are float32, not because the flag
-is off. The tests turn it off in their own thread, to check that a float32 job needs no float64
-(`tests/test_engine_precision_profile.py`).
+until the block ends (jax 0.10.2). `engine` turns the default on once, when imported. A float32
+stage is float32 because its arrays are float32, not because the flag is off; but with it on, one
+array made without a type, or a helper that names float64, can widen part of a float32 run unseen.
+So a run **none of whose precision settings names float64** (`Precision(profile="float32")`, with
+pricing's products in any format) runs with the flag off, in its own thread only
+(`engine.precision.run_formats`, I-130, decision A-22): no float64 value can exist in it.
+`RunResult.numerics["float64_enabled"]` records it. Any other run keeps it on, and is protected by
+strict promotion alone (`tests/test_engine_precision_profile.py`).
 
 **Matrix products** (decision A-22). A product's precision is part of its compute
 format. Left unstated, XLA picks the device's: TensorFloat-32 for a float32 product on an
@@ -590,7 +596,7 @@ evaluation date (each trade carries its own, I-64). Until 2026-10-01 a lock seri
 HTTP jobs (decision A-14) go through a durable SQLite job queue
 (`engine/api/job_queue.py`) to one single-threaded engine worker process per host
 (`engine/api/worker.py`). The API stores each request body as received; the worker parses it
-as the route did, calls `price_portfolio` with x64 on, as every engine process has it, and
+as the route did, calls `engine.run.run`, as a Python caller does, and
 stores the result document, so a job prices bit for bit as a direct call. Jobs run one at a
 time in submission order: the worker owns every device on its host (the API server keeps its
 own JAX on the CPU), splits each job's scenarios across them

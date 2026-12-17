@@ -91,9 +91,11 @@ from engine.market_simulation.config import CamConfig
 from engine.precision import FORMATS, OFFSETS, ROUNDINGS, STAGES, MeanEstimate, Precision, StagePrecision, ProductOptions
 from engine.pricing.config import PricingConfig
 from engine.risk.counterparty.exposure import BASEL_FIGURES, PROFILE_FIGURES
-from engine.risk.market import MarketRiskRequest, RateRiskFactors, monte_carlo_scenarios, run_market_risk
+from engine.risk.market import RateRiskFactors, monte_carlo_scenarios
 from engine.risk.market.run import pricing_settings as market_risk_pricing_settings
-from engine.run import PortfolioRequest, RunConfig, price_portfolio
+from engine.run import (
+    MarketRiskConfig, PortfolioRequest, ResultChecks, RunConfig, RunRequest, RunRequestConfig, price_portfolio, run,
+)
 from engine.run.pipeline import pricing_settings as portfolio_pricing_settings
 from tests.support.compiles import count_compiles
 
@@ -231,7 +233,7 @@ class PortfolioCampaign:
 
 @dataclass(frozen=True)
 class MarketRiskCampaign:
-    """`run_market_risk` of `trades` on `market` under Monte Carlo shifts of every curve
+    """The market-risk analytic of `trades` on `market` under Monte Carlo shifts of every curve
     pillar (`covariance` of the `horizon_days` moves, in `RateRiskFactors.from_market`'s
     order), `paths` scenarios each, at each case's precision. `market_name` as a portfolio
     campaign's."""
@@ -248,6 +250,7 @@ class MarketRiskCampaign:
     seeds: Tuple[int, ...]
     quantiles: Tuple[float, ...] = (0.99, 0.975)
     replicates: int = 1
+    batch_size: int = MarketRiskConfig.batch_size
     kind = "market_risk"
 
     def scenarios(self, paths: int, seed: int):
@@ -255,8 +258,11 @@ class MarketRiskCampaign:
                                      paths, seed=seed, replicates=self.replicates)
 
     def run(self, scenarios, precision: Precision):
-        return run_market_risk(MarketRiskRequest(list(self.trades), self.market, scenarios, self.pricing,
-                                                 quantiles=self.quantiles, precision=precision))
+        """The job as a caller runs it, through the run request; a non-finite figure is measured like
+        any other, not refused."""
+        return run(RunRequest(self.market, ("market_risk",), self.trades, RunRequestConfig(
+            pricing=self.pricing, precision=precision, checks=ResultChecks("warn"),
+            market_risk=MarketRiskConfig(scenarios, quantiles=self.quantiles, batch_size=self.batch_size)))).market_risk
 
     def settings(self) -> Dict[str, str]:
         """Each product's pricing settings, as the market-risk run keys its evidence (I-114)."""

@@ -52,6 +52,7 @@ def report_policy(policy, device):
     from engine.precision.runtime import capture_compiler_runtime
     result = _plain(_resolved_metadata(policy, device.platform))
     result['compiler_runtime'] = asdict(capture_compiler_runtime())
+    result['float64_enabled'] = bool(jax.config.x64_enabled)
     return result
 
 

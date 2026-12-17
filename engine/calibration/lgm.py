@@ -62,8 +62,9 @@ from engine.market_data.market import (
 )
 from engine.models.bachelier import bachelier
 from engine.models.lgm import H as lgm_H
+from engine.models.normal import cdf_increment
 from engine.precision import matmul
-from engine.solvers.roots import DEFAULT_SOLVER, Steps, elementwise_root_tangent, implicit_root, solve
+from engine.solvers.roots import DEFAULT_SOLVER, elementwise_root_tangent, implicit_root, solve
 
 #: `IrModelBuilder::maxAtmStdDev`: a helper strike further from ATM is moved to this many ATM
 #: standard deviations (fallback rule 1).
@@ -91,13 +92,6 @@ class CalibrationError(ValueError):
     """A calibration that misses ORE's acceptance (`require_accepted`), as `LgmBuilder` fails
     without `ContinueOnCalibrationError`."""
 
-#: Steps of a bucket's volatility and of a helper's y* (`engine.solvers.roots`). Bisection's
-#: are the counts before Newton (A-21). Newton's are measured (2026-10-07, the shared sloped market
-#: today and on 256 LGM and Hull-White paths): a bucket reaches its rounding in 5 steps, a y*
-#: from 0 in 3; each count has two steps of margin
-#: (tests/test_root_solvers.py).
-SIGMA_STEPS = Steps(bisection=60, newton=7)
-Y_STAR_STEPS = Steps(bisection=100, newton=5)
 
 #: y*'s starting window, widened when it does not hold the root.
 Y_STAR_WINDOW = 1.0
@@ -381,7 +375,8 @@ def price_pair(instrument: BasketInstrument, disc, index, vol, reversion: float,
 
 def _corrections(instrument: BasketInstrument, legs: _Legs):
     """proRata `S_j` per fixed coupon and `S_m1` at the start (`AnalyticLgmSwaptionEngine::
-    calculate`, nominal 1)."""
+    calculate`, nominal 1), and the corrections of the floating coupons beyond the fixed
+    schedule, which ORE's loop leaves out of both."""
     correction = (legs.float_amount - legs.flat_amount) * legs.float_df
     dtype = correction.dtype
     owned = jnp.asarray(instrument.owner) >= 0
@@ -395,20 +390,33 @@ def _corrections(instrument: BasketInstrument, legs: _Legs):
     shifted = jnp.concatenate([sum1[..., 1:], jnp.zeros_like(sum1[..., :1])], axis=-1)
     S = (sum2 + shifted) / legs.fixed_df
     S_m1 = sum1[..., 0] / legs.d0
-    return S, S_m1
+    return S, S_m1, jnp.sum(jnp.where(owned, 0.0, correction), axis=-1)
 
 
 def _analytic_lgm(instrument, legs: _Legs, reversion, zeta_expiry, strike, receiver, solver: str):
     """`AnalyticLgmSwaptionEngine::calculate` (j1 = k1 = 0: a helper starts after expiry), in
     closed form around the root y* of the exercise boundary (`yStarHelper`), found by `solver`
-    from 0. A helper is struck within `MAX_ATM_STD_DEV` of the money, so y* is near 0, and from
-    there Newton converges in 3 steps; from the y* of another volatility (a warm start) it can
-    start far up the boundary's steep side and need more (measured in float32 on a path:
-    5 steps from -0.5 left a helper 2% off). The price is stationary in y* at the root, so its
-    first derivatives with y* held fixed are exact; y* still carries its implicit derivative
-    (`implicit_root`), which the second derivatives need: a calibration's second-order response
-    to the curves (`calibrated_values`), an option's Gamma through its recalibration."""
-    S, S_m1 = _corrections(instrument, legs)
+    from 0: a helper is struck within `MAX_ATM_STD_DEV` of the money, so y* is near 0.
+
+    ORE sums the swap's flows, amounts a_j paid at T_j and -1 at the start, each times its discount
+    factor and `Phi(w (y* + dH_j zeta) / sqrt(zeta))`, dH_start = 0: terms of the notional's size
+    that cancel down to the option's value, which in float32 leaves a cheap helper few digits (a
+    calibration the solver had fitted missed the 1e-4 acceptance). Taking `Phi(w y* / sqrt(zeta))`
+    out of every term gives the same sum without the cancellation, the difference form of every
+    kernel (A-16):
+
+        sum_j a_j P(T_j) (Phi(y*/sqrt(zeta) + dH_j sqrt(zeta)) - Phi(y*/sqrt(zeta)))
+            + w Phi(w y* / sqrt(zeta)) V,
+
+    with V the swap's value, `annuity (K - F)`: exactly 0 for a helper at the money. (V also holds
+    the corrections ORE leaves out, `_corrections`. It relies on the floating leg telescoping,
+    each coupon paid where it ends and the next begins, as every `SwaptionHelper`'s does.)
+
+    The price is stationary in y* at the root, so its first derivatives with y* held fixed are
+    exact; y* still carries its implicit derivative (`implicit_root`), which the second
+    derivatives need: a calibration's second-order response to the curves
+    (`calibrated_values`), an option's Gamma through its recalibration."""
+    S, S_m1, left_out = _corrections(instrument, legs)
     amounts = jnp.asarray(instrument.fixed_accrual) * strike[..., None] - S      # [..., Nf]
     H0 = lgm_H(reversion, jnp.asarray(instrument.float_start[0]))
     dH = lgm_H(reversion, jnp.asarray(instrument.fixed_pay)) - H0                # [Nf]
@@ -419,24 +427,28 @@ def _analytic_lgm(instrument, legs: _Legs, reversion, zeta_expiry, strike, recei
     D_last, dH_last = jnp.take(D, instrument.last, axis=-1), jnp.take(dH, instrument.last, axis=-1)
     shape = jnp.broadcast_shapes(legs.d0.shape, zeta.shape[:-1])
     y_star = implicit_root(_y_star_helper, (amounts, D, dH, zeta, S_m1, legs.d0, D_last, dH_last),
-                           jnp.zeros(shape, dtype=legs.d0.dtype), solver=solver, steps=Y_STAR_STEPS,
-                           increasing=False, window=Y_STAR_WINDOW)
+                           jnp.zeros(shape, dtype=legs.d0.dtype), solver=solver, increasing=False,
+                           window=Y_STAR_WINDOW)
     sqrt_zeta = jnp.sqrt(zeta[..., 0])
+    boundary = y_star / sqrt_zeta
     w = jnp.where(receiver, 1.0, -1.0)   # ORE: Call (payer) -> -1, Put (receiver) -> +1
-    Phi = lambda arg: norm.cdf(w * arg / sqrt_zeta)  # noqa: E731
-    total = jnp.sum(amounts * D * norm.cdf(w[..., None] * (y_star[..., None] + dH * zeta) / sqrt_zeta[..., None]),
-                    axis=-1)
-    total = total - S_m1 * legs.d0 * Phi(y_star)
-    total = total + D_last * Phi(y_star + dH_last * zeta[..., 0]) - legs.d0 * Phi(y_star)
-    return w * total
+    swap = legs.annuity * (strike - legs.forward) + left_out
+    flows = jnp.sum(amounts * D * cdf_increment(boundary[..., None], dH * sqrt_zeta[..., None]), axis=-1)
+    return flows + D_last * cdf_increment(boundary, dH_last * sqrt_zeta) + w * norm.cdf(w * boundary) * swap
 
 
 def _y_star_helper(y, params):
-    """`yStarHelper`: the underlying at expiry as a function of the state y, decreasing in it."""
+    """`yStarHelper`: the underlying at expiry as a function of the state y, decreasing in it,
+    over its largest exponential where that exceeds 1. The division moves neither the root nor a
+    Newton step (the divisor is held fixed). Without it the exponentials of a long swap overflow
+    where the search looks at a high volatility, and a negative strike's coupons against the
+    notional are then inf - inf (I-131)."""
     amounts, D, dH, zeta, S_m1, d0, D_last, dH_last = params
-    bond = lambda h, y: jnp.exp(-h * y - 0.5 * h ** 2 * zeta[..., 0])  # noqa: E731
-    bonds = jnp.exp(-dH * y[..., None] - 0.5 * dH ** 2 * zeta)
-    return jnp.sum(amounts * D * bonds, axis=-1) - S_m1 * d0 + D_last * bond(dH_last, y) - d0
+    exponent = lambda h, y, zeta: -h * y - 0.5 * h ** 2 * zeta  # noqa: E731
+    coupons, notional = exponent(dH, y[..., None], zeta), exponent(dH_last, y, zeta[..., 0])
+    largest = jax.lax.stop_gradient(jnp.maximum(jnp.maximum(jnp.max(coupons, axis=-1), notional), 0.0))
+    return (jnp.sum(amounts * D * jnp.exp(coupons - largest[..., None]), axis=-1)
+            + D_last * jnp.exp(notional - largest) - (1.0 + S_m1) * d0 * jnp.exp(-largest))
 
 
 # ---------------------------------------------------------------------------
@@ -593,8 +605,7 @@ def _bucket(instrument: BasketInstrument, disc, index, vol, zeta_before, dt, *, 
         base, market = params
         return model_value(base + sigma ** 2 * dt) - market
 
-    sigma = solve(residual, (base, market), vol, solver=solver, steps=SIGMA_STEPS, increasing=True,
-                  bracket=SIGMA_BRACKET)
+    sigma = solve(residual, (base, market), vol, solver=solver, increasing=True, bracket=SIGMA_BRACKET)
     zeta = base + sigma ** 2 * dt
     hit = sigma >= SIGMA_BRACKET[1] * (1.0 - ceiling_tolerance(dtype))
     return sigma, market, model_value(zeta), hit, zeta

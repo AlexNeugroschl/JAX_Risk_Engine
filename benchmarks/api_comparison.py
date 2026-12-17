@@ -70,10 +70,11 @@ def request_body(campaign, paths, seed, label, output):
         body["trade_type"] = trade.product
         trades.append(body)
     market = wire(campaign.market)
-    body ={"market": market, "portfolio": trades, "analytics": ["market_risk"],
+    body = {"market": market, "portfolio": trades, "analytics": ["market_risk"],
             "config": {"pricing": wire(campaign.pricing),
                        "precision": PrecisionSchema.from_dataclass(precision).model_dump(mode="json"),
-                       "market_risk": {"quantiles": list(campaign.quantiles), "scenarios": {
+                       "market_risk": {"quantiles": list(campaign.quantiles), "batch_size": campaign.batch_size,
+                                       "scenarios": {
                            "source": "historical", "history": levels.tolist(),
                            "factors": factors.factors.labels(),
                            "horizon_days": horizon}}}, "outputs": {"pnl": output}}
@@ -218,8 +219,8 @@ def worker(point, directory):
     from engine.api.job_queue import JobQueue
     from tests.support.precision_campaigns import COMPARISON_CAMPAIGNS
 
-    campaign = COMPARISON_CAMPAIGNS[point["campaign"]]()
-    label = "float64" if point["label"] in ("ore:float64", "float64:reference") else point["label"]
+    campaign = dataclasses.replace(COMPARISON_CAMPAIGNS[point["campaign"]](), batch_size=point["batch_size"])
+    label = "float64" if point["implementation"] == "ore" else point["label"]
     bodies = {str(seed): request_body(campaign, point["paths"], seed, label, point["output"])
               for seed in point["seeds"]}
     atomic_json(directory / "requests.json", bodies)
@@ -239,6 +240,8 @@ def worker(point, directory):
                "--backend", point["backend"], "--queue", env["JAX_RISK_JOB_QUEUE"],
                "--lock", env["JAX_RISK_WORKER_LOCK"], "--metadata", str(directory / "environment.json"),
                "--parent-pid", str(os.getpid())]
+    if point["implementation"] == "ore":
+        command += ["--ore-threads", str(point["ore_threads"])]
     if point.get("expected_gpu"):
         command += ["--expected-gpu", point["expected_gpu"]]
     with service([sys.executable, "-m", "benchmarks.api_comparison", "--serve", str(directory)],
@@ -263,9 +266,10 @@ def worker(point, directory):
             samples = []
             queue = JobQueue(env["JAX_RISK_JOB_QUEUE"])
             try:
-                # First request uses the same workload as repeats, with no warm-up
-                # pricing job and no idempotency key that could return cached results.
-                plan = [(point["seeds"][0], "first")]
+                # The engine's first request compiles: the same workload as the repeats, with no
+                # warm-up pricing job and no idempotency key that could return cached results.
+                # ORE has nothing to compile, and a large book takes it hours: repeats alone.
+                plan = [(point["seeds"][0], "first")] if point["implementation"] == "jax" else []
                 plan += [(seed, "repeat") for seed in point["seeds"] for _ in range(point["repeats"])]
                 for index, (seed, phase) in enumerate(plan):
                     elapsed, run_id, document, pnl = timed_request(client, bodies[str(seed)], point["timeout"])
@@ -299,6 +303,8 @@ def worker(point, directory):
 
 
 def collect(args):
+    from benchmarks.comparison import ORE, unsupported
+
     directory = args.out.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     if any(directory.iterdir()):
@@ -306,20 +312,25 @@ def collect(args):
     requests = []
     for campaign in args.workloads:
         for count in sorted(args.paths):
-            requests.append({"campaign": campaign, "backend": "cpu", "implementation": "ore", "label": "ore:float64",
-                             "paths": count, "directory": f"{campaign}/ore/{count}"})
             for backend in args.backends:
-                for name in args.formats:
-                    for policy in (["combined"] if name == "float64" else args.policies):
-                        label = "float64" if name == "float64" else f"pricing:{name}" if policy == "combined" else f"pricing:{policy}:{name}"
-                        requests.append({"campaign": campaign, "backend": backend, "implementation": "jax", "label": label,
-                                         "paths": count, "directory": f"{campaign}/{backend}/{policy}-{name}/{count}"})
+                if backend == ORE:
+                    requests.append({"campaign": campaign, "backend": "cpu", "implementation": "ore",
+                                     "label": "ore:float64", "paths": count, "directory": f"{campaign}/ore/{count}"})
+                    continue
+                requests += [{"campaign": campaign, "backend": backend, "implementation": "jax", "label": name,
+                              "paths": count, "directory": f"{campaign}/{backend}/{name}/{count}"}
+                             for name in args.formats]
     for point in requests:
         point.update(seeds=args.seeds, repeats=args.repeats, output=args.output, timeout=args.timeout,
-                     gemm=args.gemm, expected_gpu=args.expected_gpu)
+                     gemm=args.gemm, expected_gpu=args.expected_gpu, batch_size=args.batch_size,
+                     ore_threads=args.ore_threads)
     atomic_json(directory / "manifest.json", {"schema_version": 2, "transport": "api", "requests": requests})
     for point in requests:
         destination = directory / point["directory"]
+        reason = unsupported(point["backend"], point["label"])
+        if reason:
+            atomic_json(destination / "result.json", {**point, "status": "unsupported", "reason": reason})
+            continue
         print(f"Measuring API {point['directory']}", flush=True)
         code = launch_worker([sys.executable, "-m", "benchmarks.api_comparison", "--worker", json.dumps(point),
                               "--out", str(destination)], destination, args.timeout)
@@ -348,24 +359,37 @@ def load_points(directories):
                 raise ValueError("result does not match manifest")
             point["root"] = str(root)
             points.append(point)
+    # An ORE baseline is reused across engine versions (`compare`); the engine's own rows are read
+    # against each other, so they come from one.
+    for key in ("engine", "tool_digest"):
+        if len({p["environment"]["environment"][key] for p in points
+                if p["implementation"] == "jax" and p["status"] == "ok"}) > 1:
+            raise ValueError(f"the engine's points were measured on different source trees: {key} differs")
     return points
 
 
+#: What an ORE result depends on besides its request: ORE. The engine's own version does not move it,
+#: so a baseline that took hours is measured once and joined (`--merge`) to later engine runs.
+ORE_PACKAGE = "open-source-risk-engine"
+
+
 def compare(reference, candidate, rtol, atol):
-    """Match every repeat to the ORE result with the same seed, never just summary means."""
+    """Match every repeat to the ORE result with the same seed, never just summary means: each
+    sample's named errors and the paths of the two snapshots."""
     if reference["seeds"] != candidate["seeds"] or reference["output"] != candidate["output"]:
         raise ValueError("seeds or output requirements differ")
-    for key in ("engine", "tool_digest", "versions"):
-        if reference["environment"]["environment"][key] != candidate["environment"]["environment"][key]:
-            raise ValueError(f"implementation environment differs: {key}")
+    versions = [p["environment"]["environment"]["versions"][ORE_PACKAGE] for p in (reference, candidate)]
+    if versions[0] != versions[1]:
+        raise ValueError(f"ORE versions differ: {versions}")
     a = read_json(Path(reference["root"]) / "requests.json")
     b = read_json(Path(candidate["root"]) / "requests.json")
     for seed in a:
-        # Precision is the experimental variable. All financial inputs and required
-        # outputs must match; no setting is silently dropped by the ORE adapter.
+        # Precision is the experimental variable and the batch size moves no result. All financial
+        # inputs and required outputs must match; no setting is silently dropped by the ORE adapter.
         left, right = a[seed], b[seed]
-        left["config"].pop("precision")
-        right["config"].pop("precision")
+        for body in (left, right):
+            body["config"].pop("precision")
+            body["config"]["market_risk"].pop("batch_size")
         if left != right:
             raise ValueError("API workloads differ")
     refs = {s["seed"]: s for s in reference["samples"] if s["phase"] == "repeat"}
@@ -376,9 +400,62 @@ def compare(reference, candidate, rtol, atol):
             if not result.is_relative_to(Path(point["root"]).resolve()):
                 raise ValueError("snapshot escapes point directory")
             return result
-        checks.append(named_errors(path(reference, refs[sample["seed"]]["snapshot"]),
-                                   path(candidate, sample["snapshot"]), rtol, atol))
+        pair = path(reference, refs[sample["seed"]]["snapshot"]), path(candidate, sample["snapshot"])
+        checks.append((named_errors(*pair, rtol, atol), *pair))
     return checks
+
+
+def risk_figures(names):
+    """The portfolio's VaR and ES among a snapshot's names."""
+    return [n for n in names if n.startswith(("portfolio/VaR_", "portfolio/ES_"))]
+
+
+def basel(pairs):
+    """Decision A-11's standard for the market-risk figures, on `(ORE snapshot, candidate snapshot)`
+    per seed: the P&L attribution test's green zone between the two portfolio P&Ls at every seed,
+    and the largest root mean square VaR or ES error as a share of the figure's sampling error (its
+    spread over ORE's seeds; None below three). `passes` is None where the share is."""
+    import numpy as np
+    from scipy import stats
+    from tests.support.precision_evidence import Standard
+
+    standard, spearman, ks, figures = Standard.load(), [], [], {}
+    for reference, candidate in pairs:
+        with np.load(reference, allow_pickle=False) as a, np.load(candidate, allow_pickle=False) as b:
+            x, y = a["portfolio/PnL"], b["portfolio/PnL"]
+            spearman.append(float(stats.spearmanr(x, y).statistic))
+            ks.append(float(stats.ks_2samp(x, y).statistic))
+            for name in risk_figures(a.files):
+                figures.setdefault(name, []).append((float(a[name]), float(b[name])))
+    share = None
+    if len(pairs) >= 3:
+        values = np.asarray(list(figures.values()))                   # [figures, seeds, (ORE, candidate)]
+        error = np.sqrt(np.mean((values[..., 1] - values[..., 0]) ** 2, axis=-1))
+        spread = np.std(values[..., 0], axis=-1, ddof=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            share = float(np.max(np.where(error == 0.0, 0.0, error / spread), initial=0.0))
+        share = share if math.isfinite(share) else None
+    green = standard.green(spearman, ks)
+    return {"spearman": min(spearman), "kolmogorov_smirnov": max(ks), "green": green, "error_share": share,
+            "passes": None if share is None else green and share <= standard.statistical}
+
+
+def accuracy_against(reference, point, rtol, atol):
+    """One point's accuracy against ORE: the errors of every output, the largest of the VaR and ES
+    and of the portfolio P&L relative to the figure, whether every output matches within the
+    tolerance (what a float64 run must do) and Basel's standard (what a lower precision is read by)."""
+    checks = compare(reference, point, rtol, atol)
+    errors = [errors for errors, _, _ in checks]
+
+    def largest(names):
+        values = [e[n].get("relative_error") for e in errors for n in names]
+        return None if any(v is None for v in values) else max(values, default=None)
+
+    by_seed = {sample["seed"]: pair for sample, (_, *pair) in zip(point["samples"], checks)}
+    finite = all("max_absolute_error" in row for e in errors for row in e.values())
+    return {"checks": errors, "risk_error": largest(risk_figures(errors[0])), "pnl_error": largest(["portfolio/PnL"]),
+            "accuracy": "PASS" if all(row["status"] == "PASS" for e in errors for row in e.values()) else "FAIL",
+            "basel": basel(list(by_seed.values())) if finite else None}
 
 
 def write_report(directory, points, rtol, atol):
@@ -386,30 +463,29 @@ def write_report(directory, points, rtol, atol):
     rows = []
     for point in points:
         row = {k: point[k] for k in ("campaign", "implementation", "backend", "label", "paths", "status")}
+        row["ore_threads"] = point.get("ore_threads")
         row.update(accuracy="unmeasured", ore_speedup=None, reason=point.get("reason"))
         if point["status"] == "ok":
             samples = point["samples"]
             first = [s["seconds"] for s in samples if s["phase"] == "first"]
             warm = [s["seconds"] for s in samples if s["phase"] == "repeat"]
-            expected = len(point["seeds"]) * point["repeats"]
             seed_counts = Counter(s["seed"] for s in samples if s["phase"] == "repeat")
-            if (len(first) != 1 or len(warm) != expected
+            if (len(first) != (point["implementation"] == "jax")
                     or seed_counts != {seed: point["repeats"] for seed in point["seeds"]}
                     or len({s["run_id"] for s in samples}) != len(samples)
                     or any(not math.isfinite(s["seconds"]) or s["seconds"] <= 0 for s in samples)):
                 row.update(status="failed", reason="incomplete measurements or reused run ids")
             else:
-                row.update(first_seconds=first[0], repeat_median_seconds=statistics.median(warm),
+                row.update(first_seconds=first[0] if first else None, repeat_median_seconds=statistics.median(warm),
                            repeat_min_seconds=min(warm), repeat_max_seconds=max(warm),
-                           warm_compiles=sum(s["compiles"] or 0 for s in samples if s["phase"] == "repeat"))
+                           warm_compiles=sum(s["compiles"] or 0 for s in samples if s["phase"] == "repeat"),
+                           products=samples[-1].get("products") or {})
                 reference = references.get((point["campaign"], point["paths"]))
                 if reference is not None:
                     try:
-                        row["checks"] = compare(reference, point, rtol, atol)
-                        row["accuracy"] = "PASS" if all(r["status"] == "PASS" for checks in row["checks"] for r in checks.values()) else "FAIL"
-                        if row["accuracy"] == "PASS":
-                            ore_times = [s["seconds"] for s in reference["samples"] if s["phase"] == "repeat"]
-                            row["ore_speedup"] = statistics.median(ore_times) / row["repeat_median_seconds"]
+                        row.update(accuracy_against(reference, point, rtol, atol))
+                        ore_times = [s["seconds"] for s in reference["samples"] if s["phase"] == "repeat"]
+                        row["ore_speedup"] = statistics.median(ore_times) / row["repeat_median_seconds"]
                     except (ValueError, KeyError, OSError, zipfile.BadZipFile, EOFError) as exc:
                         row["reason"] = str(exc)
         rows.append(row)
@@ -419,16 +495,27 @@ def write_report(directory, points, rtol, atol):
     lines = ["# API comparison: ORE and JAX", "",
              "Client wall time from POST /runs through completed numerical results, including P&L artifact downloads.",
              "Both use the production HTTP API and durable queue. ORE uses a benchmark-only CPU worker and RiskStatistics on its trade P&L. Each scenario is valued once; ORE uses disjoint batches of at most 4096 scenarios to fit its historical calendar, with all batch setup inside the timer.",
-             "Service/hardware discovery and common synthetic-history preparation are outside the timer. First-job time includes lazy initialization and compilation; repeats are new jobs on the same worker.",
+             "Service/hardware discovery and common synthetic-history preparation are outside the timer. The engine's first job includes lazy initialization and compilation; repeats are new jobs on the same worker. ORE compiles nothing and has no first job.",
              "Synthetic histories express the existing campaign's Sobol shocks; these are not observed market histories. JAX also computes its usual uncertainty diagnostics; the ORE adapter returns VaR/ES without those diagnostics.",
-             "Speedup = median ORE API time / median candidate API time at the same scenario count; withheld when numerical outputs fail or cannot be compared. This is not an equal-accuracy or ORE GPU comparison.", "",
-             "| Workload | Implementation / device / format | Scenarios | Status | Accuracy vs ORE | First job s | Repeat median s | ORE speedup |",
-             "|---|---|---:|---|---|---:|---:|---:|"]
+             "ORE runs on a CPU, its trades split over the threads shown. Every other row but float64 is float32 throughout, pricing's matrix products in the named format, which the device ran natively or emulated as shown.", "",
+             "Speedup = median ORE API time / median candidate API time at the same scenario count, shown whatever the accuracy beside it. It is not an equal-accuracy or ORE GPU comparison.",
+             "VaR/ES error and P&L error: the largest over seeds, figures and scenarios, as a share of the figure's largest ORE value.",
+             f"Matches ORE: every output within rtol {rtol:g}, atol {atol:g}; a float64 run must.",
+             "Basel (decision A-11): the P&L attribution test green against ORE at every seed, and the VaR/ES errors at most 1% of the figures' sampling error. The second needs three seeds.", "",
+             "| Workload | Implementation / device / format | Threads or products | Scenarios | Status | First job s | Repeat median s | ORE speedup | VaR/ES error | P&L error | Matches ORE | Basel |",
+             "|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|"]
     for row in rows:
-        def number(key):
+        def number(key, form=".4f"):
             value = row.get(key)
-            return f"{value:.4f}" if value is not None else "—"
-        lines.append(f"| {row['campaign']} | {row['implementation']} / {row['backend']} / {row['label']} | {row['paths']} | {row['status']} | {row['accuracy']} | {number('first_seconds')} | {number('repeat_median_seconds')} | {number('ore_speedup')} |")
+            return f"{value:{form}}" if value is not None else "—"
+
+        standard = row.get("basel")
+        label = "—" if standard is None else (
+            f"{'green' if standard['green'] else 'not green'}, "
+            + (f"{standard['error_share']:.2%} of sampling error: {'PASS' if standard['passes'] else 'FAIL'}"
+               if standard["error_share"] is not None else "sampling error not measured"))
+        products = f"{row['ore_threads']} threads" if row["implementation"] == "ore" else ", ".join(sorted({f"{k} {v}" for k, v in (row.get("products") or {}).items()})) or "—"
+        lines.append(f"| {row['campaign']} | {row['implementation']} / {row['backend']} / {row['label']} | {products} | {row['paths']} | {row['status']} | {number('first_seconds')} | {number('repeat_median_seconds')} | {number('ore_speedup')} | {number('risk_error', '.2e')} | {number('pnl_error', '.2e')} | {row['accuracy']} | {label} |")
         if row.get("reason"):
             lines += ["", f"{row['campaign']} / {row['implementation']} / {row['label']}: {row['reason']}", ""]
     lines += ["", "Raw request timings, job ids, compilation counts, hardware/library metadata, numerical checks and snapshot paths: [comparison.json](comparison.json).", ""]
@@ -443,10 +530,12 @@ def run(args):
     args.out.mkdir(parents=True, exist_ok=True)
     data = write_report(args.out, points, args.rtol, args.atol)
     print(f"API comparison report: {args.out / 'report.md'}", flush=True)
-    # A measured low-precision accuracy miss is a research result, not a broken
-    # collection. Its speedup stays withheld; execution/unmeasured checks fail.
-    return int(any(r["status"] == "failed" or (r["status"] == "ok" and r["accuracy"] == "unmeasured")
-                   for r in data["comparisons"]))
+    # A low precision's miss is a result. A float64 run that does not match ORE is a defect, and so is
+    # a failed or unmeasured point; without any ORE row (a collection to merge later) nothing is compared.
+    with_ore = any(r["implementation"] == "ore" for r in data["comparisons"])
+    return int(any(r["status"] == "failed"
+                   or (r["status"] == "ok" and with_ore and r["accuracy"] == "unmeasured")
+                   or (r["label"] == "float64" and r["accuracy"] == "FAIL") for r in data["comparisons"]))
 
 
 if __name__ == "__main__":

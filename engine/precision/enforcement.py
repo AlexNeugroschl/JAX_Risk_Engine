@@ -1,23 +1,30 @@
 """
-Strict promotion inside a run (I-130; docs/internal/planning/details/precision-enforcement.md,
-phase 1).
+The JAX settings a run computes under, so that it computes only in the formats its precision
+settings name (I-130; docs/internal/planning/details/precision-enforcement.md, phases 1 and 3):
+strict promotion always, and 64-bit mode off when no setting names float64 (`run_formats`).
 
-A run computes only in the formats its precision settings name. JAX's default ("standard")
-promotion lets a float32 value meet a float64 one, or a NumPy float64 constant, and quietly
-become float64: a "float32" figure then computed in float64 (before 2026-10-01 most of them did).
+**Strict promotion.** JAX's default ("standard") promotion lets a float32 value meet a float64 one,
+or a NumPy float64 constant, and quietly become float64: a "float32" figure then computed in float64
+(before 2026-10-01 most of them did).
 Inside `strict_promotion()` such a mix is an error, so a format changes only where the engine
 converts on purpose (`engine.precision.storage`, a kernel's entry cast to its curves' type).
 Python scalars stay weakly typed and take the other operand's type, as under standard promotion.
 
-`engine.run.run` runs each job inside it. The mode is JAX's thread-local configuration context, not
-a process setting (decision A-22): a library user's own JAX code, in another thread or after the
-run, keeps the process's mode. JAX keys its compiled programs on the mode, so a program traced
-outside a run under standard promotion is traced again inside one, and the mix is found.
+**64-bit mode.** `engine` turns it on for the process, since a float64 stage needs 64-bit types to
+exist. A run none of whose settings names float64 turns it off: no float64 value can then exist on
+the device, whether it came from an array created without a type, a helper that names float64 or
+two Python scalars, none of which strict promotion sees.
+
+`engine.run.run` runs each job inside both. They are JAX's thread-local configuration contexts, not
+process settings (decision A-22): a library user's own JAX code, in another thread or after the
+run, keeps the process's modes. JAX keys its compiled programs on them, so a program traced
+outside a run is traced again inside one, and a mix is found.
 
 A refusal is `ImplicitPromotionError`, a `TypePromotionError` (so a `ValueError`) naming the
 operation, the formats it would have mixed and the source line: an engine defect to fix at the
 kernel's entry, never a setting to relax.
 """
+import contextlib
 from contextlib import contextmanager
 import os
 import re
@@ -44,6 +51,14 @@ _NOT_THE_OPERATION = {"op", "__call__", "promote_args", "promote_args_inexact", 
 class ImplicitPromotionError(TypePromotionError):
     """An operation inside a run would have changed a value's format by implicit promotion (see
     the module docstring)."""
+
+
+@contextmanager
+def run_formats(precision):
+    """The JAX settings a run at `precision` (a `Precision`) computes under, in this thread only
+    (see the module docstring)."""
+    with strict_promotion(), contextlib.nullcontext() if precision.names_float64 else jax.enable_x64(False):
+        yield
 
 
 @contextmanager
