@@ -467,6 +467,24 @@ class Precision:
             raise ValueError(f"Precision.by_trade: {unknown} not the id of a trade in this run")
 
 
+#: The formats a comparison of devices names a run's arithmetic by (decision A-31, the benchmark):
+#: float64, the engine's reference, and every other one float32 throughout but for pricing's matrix
+#: products, in the named format, one pass each (`format_precision`).
+COMPARISON_FORMATS = ("float64", "float32", "bfloat16_3x", "bfloat16", "float16", "float8_e4m3fn", "float8_e5m2")
+
+
+def format_precision(name: str) -> "Precision":
+    """The precision a comparison means by the format `name` (`COMPARISON_FORMATS`, or any other
+    compute format): float64 the default; any other float32 throughout, pricing's products in `name`
+    in one pass (`ProductOptions.single`), emulation allowed where a device has no units for it, and
+    the run's report saying which. Nothing in it names float64, so a CPU, a GPU and a TPU are asked
+    the same arithmetic."""
+    if name == "float64":
+        return Precision()
+    return Precision.research(profile="float32", pricing=StagePrecision(
+        "float32", name, "float32", product=ProductOptions.single(name)))
+
+
 def require_precision(owner: str, value) -> None:
     """Refuse anything but a `Precision` as `owner`'s precision, naming the replacement of the
     retired 32/64 shape (A-12)."""

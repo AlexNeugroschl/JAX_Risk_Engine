@@ -224,7 +224,11 @@ class TestJobQueue:
 
 
 class TestMigration:
-    """Versions 1 to 3 become version 4 in place, in one transaction (I-106)."""
+    """Versions 1 to 4 become version 5 in place, in one transaction (I-106)."""
+
+    #: What version 5 (2026-12-18) added: each job's compile time and origin, and the comparisons.
+    TO_VERSION_4 = ("ALTER TABLE jobs DROP COLUMN compile_seconds; ALTER TABLE jobs DROP COLUMN origin; "
+                    "DROP TABLE comparisons;")
 
     def test_a_version_3_file_counts_the_attempts_of_its_started_jobs(self, tmp_path):
         """Version 3 (2026-10-18) had no `attempts`: a job that had started was claimed once."""
@@ -234,11 +238,27 @@ class TestMigration:
         old.claim("w")
         old.close()
         with sqlite3.connect(path) as con:
-            con.executescript("ALTER TABLE jobs DROP COLUMN attempts; PRAGMA user_version=3;")
+            con.executescript(self.TO_VERSION_4 + "ALTER TABLE jobs DROP COLUMN attempts; PRAGMA user_version=3;")
         migrated = JobQueue(path)
         assert _version(path) == jq.SCHEMA_VERSION
         assert (migrated.get(started).attempts, migrated.get(queued).attempts) == (1, 0)
         assert migrated.claim("w").attempts == 1
+
+    def test_a_version_4_file_gains_compile_times_origins_and_comparisons(self, tmp_path):
+        path = tmp_path / "v4.sqlite3"
+        old = JobQueue(path)
+        job_id = old.submit(_body())
+        old.claim("w")
+        old.finish(job_id, "{}", compiles=3, compile_seconds=1.5)
+        old.close()
+        with sqlite3.connect(path) as con:
+            con.executescript(self.TO_VERSION_4 + "PRAGMA user_version=4;")
+        migrated = JobQueue(path)
+        assert _version(path) == jq.SCHEMA_VERSION
+        job = migrated.get(job_id)
+        assert (job.status, job.compiles, job.compile_seconds, job.origin) == (jq.DONE, 3, None, None)
+        comparison = migrated.submit_comparison(b"{}", "[]")
+        assert migrated.comparison(comparison).status == jq.COMPARISON_RUNNING
 
     def test_a_version_2_file_keeps_its_rows_and_its_unrun_job_is_interrupted(self, tmp_path):
         path = tmp_path / "v2.sqlite3"
@@ -498,7 +518,7 @@ class TestWorkerLoop:
         job_id = queue.submit(_body())
         job = queue.claim("w")
         queue.cancel(job_id)
-        counter = type("Counter", (), {"count": 0})()
+        counter = type("Counter", (), {"count": 0, "seconds": 0.0})()
         worker.run_job(queue, job, lambda job: pytest.fail("the pricer ran"), counter)
         assert (queue.get(job_id).status, queue.get(job_id).error) == (
             jq.CANCELLED, "cancelled at the 'start' phase boundary")
@@ -1012,7 +1032,7 @@ def test_a_real_run_stops_at_the_phase_boundary_a_cancel_reaches(queue, boundary
                     outputs={"npv_cube": "inline"}, models=models(), simulation=simulation(32, months=(6, 12)),
                     pricing={"bermudan": {"n_per_std": 8, "std_devs": 4.0}})
     raw = json.dumps(body).encode()
-    counter = type("Counter", (), {"count": 0})()
+    counter = type("Counter", (), {"count": 0, "seconds": 0.0})()
     looks = []
     monkeypatch.setattr(queue, "cancel_requested", lambda run_id: looks.append(run_id) or len(looks) >= boundary)
     cancelled = queue.submit(raw)

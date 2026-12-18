@@ -4,9 +4,9 @@ validated against (tests/test_sensitivity_ore_parity.py; I-51).
 
 Test tooling, not a pricer: the engine never imports it. An `OREApp` run of ORE's `SENSITIVITY`
 analytic (`SensitivityAnalysis`, OREAnalytics/orea/engine/sensitivityanalysis.cpp) over
-in-memory inputs (`tests.support.ore_inputs`): the engine's market and trades, its pricing
+in-memory inputs (`engine.ore.inputs`): the engine's market and trades, its pricing
 configuration, and ORE's `sensitivity.xml` and sensitivity simulation market written from the
-engine's `SensitivityConfig` (`sensitivity_xml`, `ore_inputs.sim_market_xml`):
+engine's `SensitivityConfig` (`sensitivity_xml`, `engine.ore.inputs.sim_market_xml`):
 
   * every curve sampled at `curve_tenors`, log-linear in the discount factor, flat forward
     beyond; each tenor's zero rate shifted by `curve_shift`, absolute, forward scheme, the shift
@@ -46,7 +46,7 @@ cross gammas with every index curve, and the oracle reads those with `DISCOUNT_I
 same tenor.
 
 One currency, one Ibor index; what the oracle cannot express is refused by name
-(`tests.support.ore_inputs.portfolio_inputs`).
+(`engine.ore.inputs.portfolio_inputs`).
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ from engine.instruments.european_swaption import SwaptionConfig
 from engine.market_data.market import Market, index_name
 from engine.pricing.config import PricingConfig
 from engine.risk.greeks.bump import SensitivityConfig
-from tests.support.ore_inputs import CCY, DISCOUNT_INDEX, portfolio_inputs, report_columns, sim_market_xml
+from engine.ore.inputs import CCY, DISCOUNT_INDEX, portfolio_inputs, report_columns, sim_market_xml
 
 #: ORE's names of the two factors that are the engine's discount curve.
 _DISCOUNT, _SWAP_DISCOUNT = f"DiscountCurve/{CCY}", f"IndexCurve/{DISCOUNT_INDEX}"
@@ -172,7 +172,8 @@ def _run(market: Market, trades: Sequence, pricing: PricingConfig, config: Sensi
     parameters.setComputeTheta(not discount_only)
     parameters.setThetaPeriod(ORE.Period(config.theta_days, ORE.Days))
     parameters.insertAnalytic("SENSITIVITY")
-    return _read(index, report_columns(run.run("sensitivity"), "sensitivity"), len(config.curve_tenors), vols)
+    return _read(index, run.run("sensitivity", lambda app: report_columns(app, "sensitivity")), len(config.curve_tenors),
+                 vols)
 
 
 def _read(index: str, report, tenors: int, vols) -> _Report:

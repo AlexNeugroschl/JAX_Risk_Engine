@@ -45,9 +45,11 @@ class TestHealthVersionAndDefaults:
     def test_version_is_the_engines_identity(self, test_client):
         body = test_client.get("/version").json()
         identity = engine_identity()
-        assert body["engine"] == {"version": identity.version, "revision": identity.revision,
-                                  "modified": identity.modified, "jax": identity.jax, "jaxlib": identity.jaxlib,
-                                  "ore": identity.ore}
+        assert body["engine"] == {"name": "jax-risk-engine", "version": identity.version,
+                                  "revision": identity.revision, "modified": identity.modified,
+                                  "source_sha256": identity.source_sha256, "jax": identity.jax,
+                                  "jaxlib": identity.jaxlib, "ore": identity.ore}
+        assert len(identity.source_sha256) == 64
         assert body["engine"]["jax"] and body["engine"]["ore"] and "jax_backend" in body
 
     def test_the_defaults_are_the_whole_config_to_copy(self, test_client):

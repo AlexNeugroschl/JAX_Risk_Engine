@@ -477,6 +477,47 @@ or an external worker with `jax-risk-worker --cpu-devices 8`. A recalibrated Ame
 scenarios took 6.8 s on one device and 3.4 s on 8 of a 24-thread CPU. Use a power of two: a count
 that does not divide a run's paths or scenarios leaves devices idle, and the run warns.
 
+### Running a request with ORE, and comparing runs
+
+Add `"engine": "ore"` to a run request and ORE itself computes it (its NPV, market risk and
+exposure, in float64 on a CPU), the result in the same format. What ORE cannot run is a `400`
+naming why: the Greeks, the calibration analytic, any precision but float64, a GPU.
+
+To compare runs, send one request to `POST /comparisons` with the variants you want and the
+oracles to read them against:
+
+```bash
+curl -X POST http://127.0.0.1:8000/comparisons -H "Content-Type: application/json" -d '{
+  "request": { ...the run request above... },
+  "variants": {"f64": {}, "f32": {"precision": {"profile": "float32"}}, "ore": {"engine": "ore"}},
+  "oracles": ["f64", "ore"]}'
+curl "http://127.0.0.1:8000/comparisons/<comparison_id>?wait=30"
+```
+
+Each variant is an ordinary run (its result at `GET /runs/<id>`); the comparison's `result`
+lists problems first, then each variant's timing, each against each oracle figure by figure, and
+the speedups. Runs for a GPU or TPU host go to the API named for that backend in
+`JAX_RISK_BACKENDS` (`{"gpu": "http://<host>:8000"}`); the rest run here. An earlier run can be an
+oracle (`{"name": "ore-baseline", "run_id": "<id>"}`) for as long as it is still valid: an ORE run
+until ORE would be given other inputs, an engine run until the engine's source changes. See
+[HTTP API: comparisons](../reference/http-api.md#comparisons-post-comparisons).
+
+### The UI
+
+```bash
+.venv/Scripts/python.exe -m uvicorn ui.app:app
+```
+
+then open `http://127.0.0.1:8000/`. The page is a client of the same API (`ui/`, which adds the
+portfolio routes to the engine's): pick a saved portfolio (the run requests under
+`JAX_RISK_PORTFOLIOS`, by default the benchmark's book and the dataset generator's builds) or generate
+one, add variants (engine, backend, format) and tick the oracles, or edit the request as JSON: the
+form and the JSON stay in step. A comparison's page shows its runs live, then the problems, the
+accuracy and speed against each oracle, the time of each variant, each figure against an oracle, the
+exposure profiles and VaR/ES, each chart with its table; everything exports (the comparison and the
+request sent as JSON, the figures and timing as CSV, each chart as SVG, the page as an HTML report).
+A finished run's "Use as oracle" adds it to the next comparison as an earlier-run oracle.
+
 ## Pricing a portfolio from Python
 
 A run takes today's market, the trades, and the run configuration. Each trade names its id,

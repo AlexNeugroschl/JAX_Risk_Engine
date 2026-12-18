@@ -1,15 +1,20 @@
 """
 ORE's inputs built in memory, and an `OREApp` run over them in this process: the conventions,
 curves, today's market configuration and pricing engines as XML strings, the trades as ORE's
-trade XML, and the market data and fixings as ORE's text lines. Shared by every oracle:
-tests/support/ore_lgm_oracle.py (one swaption's NPV), ore_npv_oracle.py (a portfolio's NPVs),
-ore_sensitivity_oracle.py (its sensitivity analysis), ore_market_risk_oracle.py (its historical
-simulation VaR) and ore_xva_oracle.py (its exposure simulation); the portfolio oracles build
-their inputs with `portfolio_inputs`, which refuses by name what they cannot express.
+trade XML, and the market data and fixings as ORE's text lines. Shared by ORE as an engine
+(`engine.ore.run`: its NPV, `engine.ore.npv`; its market risk, `engine.ore.market_risk`; its
+exposure, `engine.ore.exposure`) and by the parity tests' oracles (tests/support/ore_*.py); a
+portfolio's inputs are built by `portfolio_inputs`, which refuses by name what they cannot express.
 
-Test tooling: the engine never imports it. One currency (`CCY`) with its discount curve, one
-Ibor index's forwarding curve and an ATM normal swaption matrix: the market of the parity tests
-and of the shared portfolio (tests/support/portfolio.py).
+**ORE's inputs are data** (`OreInputs`): the `InputParameters` settings that decide a result,
+recorded in order, with the files ORE reads (a market-risk run's scenarios), applied to ORE's
+`InputParameters` only when run (`run_app`). So what ORE is given can be fingerprinted
+(`OreInputs.sha256`): two runs with one fingerprint gave ORE the same inputs. How ORE runs (its
+threads, results path and log) is not an input: `run_app` sets it.
+
+One currency (`CCY`) with its discount curve, one Ibor index's forwarding curve and an ATM normal
+swaption matrix: the market of the parity tests, of the shared portfolio
+(tests/support/portfolio.py) and of the generated datasets.
 
 What is built:
   * Trades: the engine's own trades, each leg's schedule passed as explicit `<Dates>` from the
@@ -37,15 +42,20 @@ Log file: `OREApp` needs a real log path and keeps the file open, so one scratch
 process is reused (`_scratch_dir`).
 
 Global state: `OREApp` sets ORE's evaluation date (restored by `run_app`) and its process-wide
-`InstrumentConventions` (no SWIG accessor to restore). Another reason not to run it inside a
-pricing process.
+`InstrumentConventions` (no SWIG accessor to restore). So ORE as an engine runs in a process of
+its own (`engine.api.worker`), never in the engine's.
 """
 from __future__ import annotations
 
 import functools
+import gc
+import hashlib
+import json
 import tempfile
+import traceback
 from dataclasses import dataclass
-from typing import Iterable, Mapping, Optional, Sequence, Union
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union
 
 import numpy as np
 import ORE
@@ -645,13 +655,84 @@ def fixing_lines(index: str, fixings: Optional[Mapping[ORE.Date, float]]) -> lis
 
 # --- the run ------------------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class OreFile:
+    """A file ORE reads, named in `OreInputs.files`: a setting given one is passed the path
+    `run_app` writes the file to."""
+    name: str
+
+
+#: `InputParameters` settings that say how ORE runs rather than what it computes, which `run_app`
+#: sets: they are not inputs, so they never move a fingerprint. ORE's threads split the trades
+#: and give the same numbers as one (measured on market risk and exposure, 2026-12-17).
+RUN_SETTINGS = ("setResultsPath", "setThreads")
+#: The values a setting may be given, each of which reads the same in every process (`OreInputs.sha256`).
+_SETTING_VALUES = (str, bool, int, float, OreFile, ORE.Period)
+
+
+class OreInputs:
+    """Everything one ORE run is given, as data (see the module docstring): the evaluation date,
+    the market data and fixings lines, the `InputParameters` settings in the order made (each
+    recorded by calling it on this object, as on `ORE.InputParameters`: `inputs.setPortfolio(xml)`),
+    and the files those settings read (`file`)."""
+
+    def __init__(self, asof: ORE.Date, market: Sequence[str] = (), fixings: Sequence[str] = ()):
+        self.asof = asof
+        self.market = tuple(market)
+        self.fixings = tuple(fixings)
+        self.files: Dict[str, str] = {}
+        self._settings: List[Tuple[str, tuple]] = []
+
+    def __getattr__(self, name: str):
+        # Only for names this object lacks: ORE's settings, recorded.
+        if name.startswith("_") or not (name.startswith("set") or name == "insertAnalytic") \
+                or not hasattr(ORE.InputParameters, name):
+            raise AttributeError(f"{name!r} is not a setting of ORE's InputParameters")
+        if name in RUN_SETTINGS:
+            raise AttributeError(f"{name} says how ORE runs, not what it computes: run_app sets it")
+
+        def record(*args):
+            unreadable = [a for a in args if not isinstance(a, _SETTING_VALUES)]
+            if unreadable:
+                raise TypeError(f"{name}: {unreadable!r} is not a value a fingerprint can read "
+                                f"({', '.join(t.__name__ for t in _SETTING_VALUES)})")
+            self._settings.append((name, args))
+        return record
+
+    @property
+    def settings(self) -> Tuple[Tuple[str, tuple], ...]:
+        return tuple(self._settings)
+
+    def file(self, name: str, text: str) -> OreFile:
+        """A file of `text` for a setting to read, as `OreFile(name)`."""
+        self.files[name] = text
+        return OreFile(name)
+
+    def apply(self, parameters: "ORE.InputParameters", directory: Path) -> None:
+        """Make every recorded setting on `parameters`, each file's path under `directory`, with
+        forward slashes (ORE reads a Windows path's backslashes as escapes)."""
+        for name, args in self._settings:
+            getattr(parameters, name)(*((directory / a.name).as_posix() if isinstance(a, OreFile) else a for a in args))
+
+    def sha256(self) -> str:
+        """The fingerprint of what ORE is given: these inputs and ORE's version. Equal
+        fingerprints, the same inputs to the same ORE."""
+        document = {"ore": ORE.__version__, "asof": iso(self.asof), "market": self.market, "fixings": self.fixings,
+                    "files": self.files,
+                    "settings": [[name, [f"{type(a).__name__}:{a}" if isinstance(a, (ORE.Period, OreFile)) else repr(a)
+                                         for a in args]] for name, args in self._settings]}
+        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def inputs(asof: ORE.Date, index: str, curves: OreCurves, vols: SwaptionVolSurface, engines: str,
-           portfolio: str, swap_index: SwapIndexConventions = SwapIndexConventions()) -> "ORE.InputParameters":
-    """The `InputParameters` every run shares; the caller adds its analytics."""
-    parameters = ORE.InputParameters()
+           portfolio: str, swap_index: SwapIndexConventions = SwapIndexConventions(),
+           fixings: Sequence[str] = ()) -> OreInputs:
+    """The inputs every run shares, the market's lines from `curves` and `vols`; the caller adds
+    its analytics."""
+    parameters = OreInputs(asof, market_lines(asof, curves, vols), fixings)
     parameters.setAsOfDate(iso(asof))
     parameters.setBaseCurrency(CCY)
-    parameters.setResultsPath(_scratch_dir())
     parameters.setEntireMarket(True)
     parameters.setAllFixings(True)
     parameters.setBuildFailedTrades(False)
@@ -667,24 +748,67 @@ def inputs(asof: ORE.Date, index: str, curves: OreCurves, vols: SwaptionVolSurfa
 #: calibration's helpers (`getCalibrationDetails`; tests/support/ore_calibration_replay.py).
 LOG_MASK, DEBUG_LOG_MASK = 31, 63
 
+_Read = TypeVar("_Read")
 
-def run_app(parameters, evaluation_date: ORE.Date, market: Sequence[str], fixings: Sequence[str],
-            required_report: str, log_mask: int = LOG_MASK) -> "ORE.OREApp":
-    """Run `OREApp` over `parameters`, ORE's evaluation date restored afterwards; raises
-    `RuntimeError` with ORE's errors and the log's alerts if `required_report` was not written.
-    `log_mask` is ORE's (`LOG_MASK`, `DEBUG_LOG_MASK`); `log_lines` reads the log."""
+
+def run_app(inputs: OreInputs, required_report: str, read: Callable[["ORE.OREApp"], _Read], *,
+            log_mask: int = LOG_MASK, threads: int = 1) -> _Read:
+    """Run `OREApp` over `inputs`, its trades split over `threads` of ORE's own, and return
+    `read(app)`: what the caller takes from the finished run (`reports`). Raises `RuntimeError`
+    with ORE's errors and the log's alerts if `required_report` was not written. ORE's evaluation
+    date is restored afterwards; `log_mask` is ORE's (`LOG_MASK`, `DEBUG_LOG_MASK`), and
+    `log_lines` reads the log.
+
+    The inputs' files are written to a directory removed after the run. ORE keeps a file open
+    while an object reading it lives, and on Windows an open file's directory cannot be removed,
+    so ORE's objects are released first, those a failure's traceback holds included (I-27): the
+    failure is raised afterwards, its message and frames' code kept."""
     previous = ORE.Settings.instance().evaluationDate
-    log_file = f"{_scratch_dir()}/log.txt"
-    try:
-        ORE.Settings.instance().evaluationDate = evaluation_date
-        app = ORE.OREApp(parameters, log_file, log_mask, False)
-        app.run(ORE.StrVector(list(market)), ORE.StrVector(list(fixings)))
-        if required_report not in app.getReportNames():
-            alerts = [line.strip() for line in log_lines() if "ALERT" in line or "ERROR" in line]
-            raise RuntimeError(f"ORE produced no {required_report} report:\n" + "\n".join(list(app.getErrors()) + alerts))
-        return app
-    finally:
-        ORE.Settings.instance().evaluationDate = previous
+    failure, result = None, None
+    with tempfile.TemporaryDirectory() as directory:
+        parameters = app = None
+        try:
+            for name, text in inputs.files.items():
+                (Path(directory) / name).write_text(text, encoding="utf-8")
+            parameters = ORE.InputParameters()
+            parameters.setResultsPath(_scratch_dir())
+            parameters.setThreads(threads)
+            inputs.apply(parameters, Path(directory))
+            ORE.Settings.instance().evaluationDate = inputs.asof
+            app = ORE.OREApp(parameters, f"{_scratch_dir()}/log.txt", log_mask, False)
+            app.run(ORE.StrVector(list(inputs.market)), ORE.StrVector(list(inputs.fixings)))
+            if required_report not in app.getReportNames():
+                alerts = [line.strip() for line in log_lines() if "ALERT" in line or "ERROR" in line]
+                raise RuntimeError(f"ORE produced no {required_report} report:\n"
+                                   + "\n".join(list(app.getErrors()) + alerts))
+            result = read(app)
+        except BaseException as error:
+            failure = error
+            _release_frames(error)
+        finally:
+            ORE.Settings.instance().evaluationDate = previous
+            del app, parameters
+            gc.collect()
+    if failure is not None:
+        raise failure
+    return result
+
+
+def _release_frames(error: BaseException) -> None:
+    """Clear the local variables of the frames of `error`'s traceback and of its causes, which
+    may hold ORE's objects (and through them an open file), keeping the traceback itself."""
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            pending.extend((current.__cause__, current.__context__))
+
+
+def reports(*names: str) -> Callable[["ORE.OREApp"], Dict[str, dict]]:
+    """A `run_app` reader of the reports `names`, each as `report_columns` gives it."""
+    return lambda app: {name: report_columns(app, name) for name in names}
 
 
 def log_lines() -> list:
@@ -725,12 +849,12 @@ class PortfolioInputs:
     vols: SwaptionVolSurface
     engines: str
     swap_index: SwapIndexConventions
-    parameters: "ORE.InputParameters"
-    market: Sequence[str]
-    fixings: Sequence[str]
+    parameters: OreInputs
 
-    def run(self, required_report: str, log_mask: int = LOG_MASK) -> "ORE.OREApp":
-        return run_app(self.parameters, self.asof, self.market, self.fixings, required_report, log_mask)
+    def run(self, required_report: str, read: Callable[["ORE.OREApp"], _Read], *, log_mask: int = LOG_MASK,
+            threads: int = 1) -> _Read:
+        """`run_app` over `parameters`."""
+        return run_app(self.parameters, required_report, read, log_mask=log_mask, threads=threads)
 
 
 def _option_engines(trades, pricing: PricingConfig):
@@ -780,8 +904,7 @@ def portfolio_inputs(market: Market, trades: Sequence, pricing: PricingConfig, o
     curves = OreCurves(data.discount_curve.times, data.discount_curve.rates, forwarding.rates)
     vols = data.swaption_vols
     engine_xml = pricingengine_xml(OreLgmEngine.of(pricing.bermudan), OreLgmEngine.of(pricing.american))
-    parameters = inputs(market.asof, index, curves, vols, engine_xml, portfolio_xml(trade_xml(t) for t in trades),
-                        swap_index)
     fixings = [line for t in trades for line in fixing_lines(index, getattr(t, "fixings", None))]
-    return PortfolioInputs(market.asof, index, market_index, curves, vols, engine_xml, swap_index, parameters,
-                           market_lines(market.asof, curves, vols), fixings)
+    parameters = inputs(market.asof, index, curves, vols, engine_xml, portfolio_xml(trade_xml(t) for t in trades),
+                        swap_index, fixings)
+    return PortfolioInputs(market.asof, index, market_index, curves, vols, engine_xml, swap_index, parameters)

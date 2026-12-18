@@ -10,3 +10,6 @@
 # bytes in the working tree are always the committed bytes.
 *.json -text
 *.csv  -text
+
+# A shell script runs on Linux machines (benchmarks/cloud/vm.sh is a startup script): LF always.
+*.sh text eol=lf

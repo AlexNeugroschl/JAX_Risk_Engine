@@ -42,7 +42,8 @@ from engine.precision.estimate import MeanEstimate, QuantileEstimate, paired_pat
 from engine.precision.evidence import RunFigures, evidence_warnings, paired_error_warning
 from engine.precision.formats import FORMAT_NAMES, FORMATS, Format, dtype_of, format_of, name_of
 from engine.precision.policy import (
-    OVERRIDES, RETIRED_SHAPE, STAGES, Overrides, Precision, StagePrecision, require_precision,
+    COMPARISON_FORMATS, OVERRIDES, RETIRED_SHAPE, STAGES, Overrides, Precision, StagePrecision, format_precision,
+    require_precision,
 )
 from engine.precision.products import SHARED, matmul, product_execution, product_precision
 from engine.precision.report import PrecisionReport, TailRepricing, devices_of, format_name, realized_format
@@ -54,6 +55,7 @@ __all__ = [
     "ExecutionPolicy",
     "InternalPrecision",
     "BLOCK",
+    "COMPARISON_FORMATS",
     "FLOAT64",
     "FORMATS",
     "FORMAT_NAMES",
@@ -83,6 +85,7 @@ __all__ = [
     "evidence_warnings",
     "format_name",
     "format_of",
+    "format_precision",
     "level_terms",
     "load",
     "matmul",

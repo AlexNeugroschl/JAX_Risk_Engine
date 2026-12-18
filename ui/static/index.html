@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JAX Risk Engine: comparisons</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="viz-root">
+  <header>
+    <h1>JAX Risk Engine</h1>
+    <nav>
+      <a href="#new">New comparison</a>
+      <a href="#comparisons">Comparisons</a>
+      <a href="/docs" target="_blank" rel="noopener">API</a>
+    </nav>
+    <span id="health" class="muted"></span>
+  </header>
+
+  <main>
+    <section id="view-new" hidden>
+      <div class="card">
+        <h2>1. Portfolio</h2>
+        <div class="row">
+          <label>Saved portfolio
+            <select id="portfolio-select"><option value="">Choose a saved portfolio…</option></select>
+          </label>
+          <button id="portfolio-load" type="button">Load</button>
+        </div>
+        <details id="generate">
+          <summary>Or generate one with the dataset generator</summary>
+          <div class="grid-form">
+            <label>Swaps <input type="number" id="gen-swap" min="0" value="10"></label>
+            <label>Europeans <input type="number" id="gen-european" min="0" value="0"></label>
+            <label>Bermudans <input type="number" id="gen-bermudan" min="0" value="0"></label>
+            <label>Americans <input type="number" id="gen-american" min="0" value="0"></label>
+            <label>Currencies <input type="text" id="gen-currencies" value="USD" title="comma-separated: USD, EUR, GBP, JPY"></label>
+            <label>Seed <input type="number" id="gen-seed" min="0" value="0"></label>
+            <label>Market <select id="gen-state"><option value="base">the reference day</option><option value="random">a random plausible day</option></select></label>
+            <label>Paths (exposure) <input type="number" id="gen-samples" min="2" value="1024"></label>
+          </div>
+          <fieldset class="row" id="gen-analytics">
+            <legend>Analytics</legend>
+            <label><input type="checkbox" value="npv" checked> today's values</label>
+            <label><input type="checkbox" value="exposure"> exposure</label>
+            <label><input type="checkbox" value="market_risk"> market risk (VaR, ES)</label>
+            <label><input type="checkbox" value="sensitivities"> Greeks</label>
+          </fieldset>
+          <button id="generate-run" type="button">Generate</button>
+          <span class="muted">ORE runs one currency (USD); choose USD to compare against ORE.</span>
+        </details>
+        <p id="portfolio-summary" class="muted">No portfolio loaded.</p>
+      </div>
+
+      <div class="card">
+        <h2>2. Variants</h2>
+        <p class="muted">Each variant is an ordinary run of the portfolio on a host of its backend. Tick the oracles the
+          others are read against; with none ticked, every engine float64 variant is one.</p>
+        <div class="row" id="presets"></div>
+        <table class="data" id="variants">
+          <thead><tr><th>Name</th><th>Engine</th><th>Backend</th><th>Format</th><th>Oracle</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>Earlier runs as oracles</h3>
+        <p class="muted">An earlier run of the same request (an ORE baseline, say), valid until it is stale. Use a finished
+          comparison's "Use as oracle" button, or give its run id.</p>
+        <div class="row">
+          <label>Name <input type="text" id="earlier-name" placeholder="ore-baseline"></label>
+          <label>Run id <input type="text" id="earlier-id" size="38"></label>
+          <button id="earlier-add" type="button">Add</button>
+        </div>
+        <ul id="earlier-list"></ul>
+      </div>
+
+      <div class="card">
+        <h2>3. Settings</h2>
+        <div class="grid-form">
+          <label>Warm runs after the first <input type="number" id="repeats" min="0" max="100" value="0"></label>
+          <label>Relative tolerance <input type="number" id="rtol" step="any" value="0.0001"></label>
+          <label>Absolute tolerance <input type="number" id="atol" step="any" value="1e-8"></label>
+          <label>Standard errors (sampling) <input type="number" id="sigmas" step="any" value="4"></label>
+          <label><input type="checkbox" id="keep"> keep the runs whatever the retention period</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>4. The request</h2>
+        <p class="muted">The exact body sent to <code>POST /comparisons</code>. Edit it here and apply, or use the form
+          above: the two stay in step.</p>
+        <textarea id="json" spellcheck="false" rows="16"></textarea>
+        <div class="row">
+          <button id="json-apply" type="button">Apply the JSON to the form</button>
+          <button id="json-download" type="button">Download</button>
+          <span id="json-error" class="error"></span>
+        </div>
+        <div class="row">
+          <button id="submit" class="primary" type="button">Run the comparison</button>
+          <span id="submit-error" class="error"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-comparisons" hidden>
+      <div class="card">
+        <h2>Comparisons</h2>
+        <table class="data" id="comparison-list">
+          <thead><tr><th>Comparison</th><th>Status</th><th>Submitted</th><th>Finished</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-comparison" hidden>
+      <div class="card">
+        <div class="row spread">
+          <h2 id="comparison-title">Comparison</h2>
+          <div class="row">
+            <button id="cancel" type="button">Cancel</button>
+            <button id="retry" type="button">Retry what failed</button>
+          </div>
+        </div>
+        <p id="comparison-status" class="muted"></p>
+        <div id="problems"></div>
+        <div class="row" id="exports"></div>
+      </div>
+      <div class="card"><h2>Runs</h2><table class="data" id="runs"><thead><tr>
+        <th>Variant</th><th>Run</th><th>Host</th><th>Status</th><th>Run s</th><th>Compile s</th><th>Queue s</th><th>Id</th><th></th>
+      </tr></thead><tbody></tbody></table></div>
+      <div id="results"></div>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

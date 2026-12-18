@@ -237,11 +237,11 @@ def test_an_option_calibrates_on_its_own_index():
 
 @pytest.mark.slow
 def test_ore_prices_a_generated_book_as_the_engine_does():
-    """A generated USD book runs through ORE's historical VaR as written: an old swap with its
+    """A generated USD book runs through ORE's historical VaR as written (ORE as an engine): an old swap with its
     fixing, and an option of each style on the 12M index, on curves whose pillars are dates. One
     setting is the test's: ORE's optimizer stops short of 1e-4 on some far out-of-the-money
     swaptions and fails the run, where the engine's fit is exact."""
-    from benchmarks.api_worker import ore_result
+    from engine.ore.run import run as run_ore
     from engine.run import run
 
     (book,), today = _book(0, mix={"swap": 2, **dict.fromkeys(trades.STYLES, 2)}, currencies=("USD",))
@@ -254,7 +254,8 @@ def test_ore_prices_a_generated_book_as_the_engine_does():
     for engine in body["config"]["pricing"].values():
         engine["bootstrap_tolerance"] = 1e-3
     schema = request.RunRequestSchema.model_validate(body)
-    ours, theirs = run(schema.check()).market_risk, ore_result(schema).market_risk
+    ore = request.RunRequestSchema.model_validate({**body, "engine": "ore"})
+    ours, theirs = run(schema.check()).market_risk, run_ore(ore.check()).market_risk
     notional = np.array([t["notional"] for t in book])
     np.testing.assert_allclose(np.asarray(ours.base_npv_per_trade) / notional,
                                np.asarray(theirs.base_npv_per_trade) / notional, rtol=0, atol=1e-11)

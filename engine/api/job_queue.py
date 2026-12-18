@@ -31,12 +31,18 @@ in the table, so two API processes racing on one key get one job.
 artifacts, but never a job submitted with `keep`; the worker applies the policy between jobs
 (`retention_seconds`, from `JAX_RISK_RETENTION_DAYS`).
 
-**The schema** is at version 4 (2026-10-19: each job's `attempts`, how many times a worker has
-claimed it). Versions 1 to 3 (the per-route jobs of 2026-10-04 and 2026-10-07, the run requests
-of 2026-10-18) are migrated in place in one `BEGIN IMMEDIATE` transaction (I-106), so a crash or
-a second process mid-migration leaves the file at its old version, intact. The rows of versions
-1 and 2 keep their kinds (`LEGACY_KINDS`): their results stay readable, and a job of theirs that
-had not run is marked `interrupted` (its route was removed, so no worker runs it).
+**Comparisons** (decision A-31, `engine.api.comparisons`): a row per comparison, its request and
+the runs it submitted (`submit_comparison`), its document stored once every run is finished
+(`finish_comparison`). A run of another host's that a comparison collected is copied into this
+queue (`import_run`), with its result, artifacts and timing, its `origin` naming where it ran.
+
+**The schema** is at version 5 (2026-12-18: each job's compile time and origin, and the
+comparisons). Versions 1 to 4 (the per-route jobs of 2026-10-04 and 2026-10-07, the run requests
+of 2026-10-18, the attempts of 2026-10-19) are migrated in place in one `BEGIN IMMEDIATE`
+transaction (I-106), so a crash or a second process mid-migration leaves the file at its old
+version, intact. The rows of versions 1 and 2 keep their kinds (`LEGACY_KINDS`): their results
+stay readable, and a job of theirs that had not run is marked `interrupted` (its route was
+removed, so no worker runs it).
 
 **A worker that stopped mid-job** (`interrupt_running`): its job is `interrupted` and never run
 again, so a job that kills its worker cannot crash-loop it; but a worker set of several hosts
@@ -72,7 +78,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Sequence, Tuple
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 PENDING, RUNNING, DONE, FAILED, INTERRUPTED, CANCELLED = "pending", "running", "done", "failed", "interrupted", \
     "cancelled"
@@ -105,9 +111,13 @@ CANCELLED_STOPPED = "cancelled: the engine worker stopped before the cancel's ph
 #: once, and once more after a host of the set failed.
 MAX_ATTEMPTS = 2
 
+#: A comparison's statuses: its runs not all finished, or its document stored.
+COMPARISON_RUNNING, COMPARISON_DONE = "running", "done"
+COMPARISON_STATUSES = (COMPARISON_RUNNING, COMPARISON_DONE)
+
 # `UPDATE ... RETURNING` makes the claim one atomic statement.
 _MIN_SQLITE = (3, 35, 0)
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _in(values) -> str:
@@ -126,6 +136,8 @@ CREATE TABLE {{name}} (
     result           TEXT,                               -- the result document (JSON)
     worker           TEXT,                               -- host:pid of the worker that claimed it
     compiles         INTEGER,                            -- XLA programs the job had to build
+    compile_seconds  REAL,                               -- and the time they took
+    origin           TEXT,                               -- an imported run: where it ran (its URL)
     submitted        REAL    NOT NULL,
     started          REAL,
     finished         REAL,
@@ -137,6 +149,22 @@ CREATE TABLE {{name}} (
 )"""
 _INDEXES = ("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, seq)",
             "CREATE INDEX IF NOT EXISTS jobs_by_finished ON jobs (finished)")
+_COMPARISONS = f"""
+CREATE TABLE IF NOT EXISTS comparisons (
+    seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+    id               TEXT    NOT NULL UNIQUE,
+    request          BLOB    NOT NULL,                   -- the comparison's HTTP body as received
+    status           TEXT    NOT NULL CHECK (status IN {_in(COMPARISON_STATUSES)}),
+    runs             TEXT    NOT NULL,                   -- the runs it submitted (JSON)
+    result           TEXT,                               -- its document, once every run is finished
+    submitted        REAL    NOT NULL,
+    finished         REAL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    keep             INTEGER NOT NULL DEFAULT 0
+)"""
+#: Version 4 to 5: each job's compile time and origin, and the comparisons.
+_TO_VERSION_5 = ("ALTER TABLE jobs ADD COLUMN compile_seconds REAL", "ALTER TABLE jobs ADD COLUMN origin TEXT",
+                 _COMPARISONS)
 _ARTIFACTS = """
 CREATE TABLE IF NOT EXISTS artifacts (
     job_id        TEXT    NOT NULL REFERENCES jobs (id),
@@ -151,24 +179,27 @@ _V1_COLUMNS = "id, request, status, failure_class, error, result, worker, compil
 
 def migration_statements(version: int) -> Tuple[str, ...]:
     """The statements that bring a file at schema `version` (0: new) to `SCHEMA_VERSION`, run in
-    one transaction by `JobQueue`. A version-3 file gains the `attempts` column (each of its
-    jobs claimed as many times as it has started, once at most). A version-1 or -2 file's table
+    one transaction by `JobQueue`. A version-3 or -4 file gains what it lacks: the `attempts`
+    column (version 3: each of its jobs claimed as many times as it has started, once at most),
+    each job's compile time and origin, and the comparisons table. A version-1 or -2 file's table
     is rebuilt (SQLite cannot widen a CHECK in place): its rows copied with their kinds, a job of
     theirs that never ran marked `interrupted` (`RETIRED_ROUTE_ERROR`)."""
     if version == 0:
-        return (_JOBS.format(name="jobs"), *_INDEXES, _ARTIFACTS)
-    if version == 3:
-        return ("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
-                "UPDATE jobs SET attempts = 1 WHERE started IS NOT NULL")
+        return (_JOBS.format(name="jobs"), *_INDEXES, _ARTIFACTS, _COMPARISONS)
+    if version in (3, 4):
+        attempts = ("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+                    "UPDATE jobs SET attempts = 1 WHERE started IS NOT NULL") if version == 3 else ()
+        return attempts + _TO_VERSION_5
     kind = "'portfolio'" if version == 1 else "kind"
     return (
-        _JOBS.format(name="jobs_v4"),
-        f"INSERT INTO jobs_v4 (seq, kind, {_V1_COLUMNS}) SELECT seq, {kind}, {_V1_COLUMNS} FROM jobs ORDER BY seq",
+        _JOBS.format(name="jobs_v5"),
+        f"INSERT INTO jobs_v5 (seq, kind, {_V1_COLUMNS}) SELECT seq, {kind}, {_V1_COLUMNS} FROM jobs ORDER BY seq",
         "DROP INDEX IF EXISTS jobs_by_status",
         "DROP TABLE jobs",
-        "ALTER TABLE jobs_v4 RENAME TO jobs",
+        "ALTER TABLE jobs_v5 RENAME TO jobs",
         *_INDEXES,
         _ARTIFACTS,
+        _COMPARISONS,
         f"UPDATE jobs SET status = '{INTERRUPTED}', error = '{RETIRED_ROUTE_ERROR}', finished = submitted "
         f"WHERE status IN ('{PENDING}', '{RUNNING}')",
     )
@@ -219,6 +250,8 @@ class Job:
     result: Optional[str] = None
     worker: Optional[str] = None
     compiles: Optional[int] = None
+    compile_seconds: Optional[float] = None
+    origin: Optional[str] = None
     submitted: Optional[float] = None
     started: Optional[float] = None
     finished: Optional[float] = None
@@ -228,7 +261,8 @@ class Job:
 
 
 _COLUMN_NAMES = ("id", "kind", "status", "request", "failure_class", "error", "result", "worker", "compiles",
-                 "submitted", "started", "finished", "cancel_requested", "keep", "attempts")
+                 "compile_seconds", "origin", "submitted", "started", "finished", "cancel_requested", "keep",
+                 "attempts")
 _COLUMNS = ", ".join(_COLUMN_NAMES)
 #: `_COLUMNS` without the two that can be large: the request and the result document.
 _SUMMARY_COLUMNS = ", ".join("NULL" if c in ("request", "result") else c for c in _COLUMN_NAMES)
@@ -237,6 +271,23 @@ _SUMMARY_COLUMNS = ", ".join("NULL" if c in ("request", "result") else c for c i
 def _job(row) -> Job:
     *head, cancel_requested, keep, attempts = row
     return Job(*head, cancel_requested=bool(cancel_requested), keep=bool(keep), attempts=attempts)
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """One comparison's row: its HTTP body, status, runs (JSON) and document (JSON, once done)."""
+    id: str
+    request: Optional[bytes]
+    status: str
+    runs: str
+    result: Optional[str]
+    submitted: float
+    finished: Optional[float]
+    cancel_requested: bool = False
+    keep: bool = False
+
+
+_COMPARISON_COLUMNS = "id, request, status, runs, result, submitted, finished, cancel_requested, keep"
 
 
 class IdempotencyConflict(ValueError):
@@ -267,9 +318,9 @@ class JobQueue:
             # then finds the file at the current version.
             version = con.execute("PRAGMA user_version").fetchone()[0]
             if version != SCHEMA_VERSION:
-                if version not in (0, 1, 2, 3):
+                if version not in (0, 1, 2, 3, 4):
                     raise RuntimeError(f"{self.path}: job queue schema version {version}, this engine reads "
-                                       f"{SCHEMA_VERSION} (and migrates 1 to 3); move the file aside")
+                                       f"{SCHEMA_VERSION} (and migrates 1 to 4); move the file aside")
                 for statement in migration_statements(version):
                     con.execute(statement)
                 con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -373,14 +424,37 @@ class JobQueue:
         return bool(self._execute("SELECT 1 FROM jobs WHERE started >= ? LIMIT 1", (since,)))
 
     def finish(self, job_id: str, result: str, compiles: Optional[int] = None,
-               artifacts: Optional[Mapping[str, Sequence[bytes]]] = None) -> None:
+               artifacts: Optional[Mapping[str, Sequence[bytes]]] = None, compile_seconds: Optional[float] = None
+               ) -> None:
         """Mark the running job `done` with its result document and its artifacts (name ->
         chunks), in one transaction: a reader never sees the row done without every chunk."""
         with self._transaction() as con:
-            for name, chunks in (artifacts or {}).items():
-                con.executemany("INSERT INTO artifacts (job_id, name, chunk, data) VALUES (?, ?, ?, ?)",
-                                [(job_id, name, i, bytes(data)) for i, data in enumerate(chunks)])
-            self._close_running(job_id, DONE, result=result, compiles=compiles)
+            self._insert_artifacts(con, job_id, artifacts)
+            self._close_running(job_id, DONE, result=result, compiles=compiles, compile_seconds=compile_seconds)
+
+    @staticmethod
+    def _insert_artifacts(con, job_id: str, artifacts: Optional[Mapping[str, Sequence[bytes]]]) -> None:
+        for name, chunks in (artifacts or {}).items():
+            con.executemany("INSERT INTO artifacts (job_id, name, chunk, data) VALUES (?, ?, ?, ?)",
+                            [(job_id, name, i, bytes(data)) for i, data in enumerate(chunks)])
+
+    def import_run(self, request: bytes, result_for: Callable[[str], str], *, origin: str, worker: Optional[str],
+                   submitted: float, started: Optional[float], finished: float, compiles: Optional[int] = None,
+                   compile_seconds: Optional[float] = None, keep: bool = False,
+                   artifacts: Optional[Mapping[str, Sequence[bytes]]] = None) -> str:
+        """Store a run another host finished as a `done` job of this queue, with its timing and
+        its artifacts, `origin` naming where it ran; the new job's id. `result_for(job_id)` is its
+        result document under the new id (its artifacts' addresses this queue's)."""
+        job_id = str(uuid.uuid4())
+        document = result_for(job_id)
+        with self._transaction() as con:
+            con.execute("INSERT INTO jobs (id, kind, request, status, result, worker, compiles, compile_seconds, "
+                        "origin, submitted, started, finished, keep, attempts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                        (job_id, RUN, bytes(request), DONE, document, worker, compiles, compile_seconds, origin,
+                         submitted, started, finished, int(bool(keep))))
+            self._insert_artifacts(con, job_id, artifacts)
+        return job_id
 
     def artifact(self, job_id: str, name: str, chunk: int) -> Optional[bytes]:
         """Chunk `chunk` of the job's artifact `name`, or None if there is no such chunk."""
@@ -388,10 +462,12 @@ class JobQueue:
                              (job_id, name, chunk))
         return rows[0][0] if rows else None
 
-    def fail(self, job_id: str, failure_class: str, error: str, compiles: Optional[int] = None) -> None:
+    def fail(self, job_id: str, failure_class: str, error: str, compiles: Optional[int] = None,
+             compile_seconds: Optional[float] = None) -> None:
         if failure_class not in FAILURE_CLASSES:
             raise ValueError(f"failure class {failure_class!r} not one of {FAILURE_CLASSES}")
-        self._close_running(job_id, FAILED, failure_class=failure_class, error=error, compiles=compiles)
+        self._close_running(job_id, FAILED, failure_class=failure_class, error=error, compiles=compiles,
+                            compile_seconds=compile_seconds)
 
     def cancel(self, job_id: str) -> Optional[str]:
         """Cancel the job (I-91): a pending one is `cancelled` at once; a running one is flagged
@@ -414,16 +490,17 @@ class JobQueue:
         rows = self._execute("SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,))
         return bool(rows and rows[0][0])
 
-    def cancel_running(self, job_id: str, error: str, compiles: Optional[int] = None) -> None:
+    def cancel_running(self, job_id: str, error: str, compiles: Optional[int] = None,
+                       compile_seconds: Optional[float] = None) -> None:
         """Mark the running job `cancelled`, stopped at a phase boundary (`error` says which)."""
-        self._close_running(job_id, CANCELLED, error=error, compiles=compiles)
+        self._close_running(job_id, CANCELLED, error=error, compiles=compiles, compile_seconds=compile_seconds)
 
     def _close_running(self, job_id: str, status: str, *, result=None, failure_class=None, error=None,
-                       compiles=None) -> None:
+                       compiles=None, compile_seconds=None) -> None:
         rows = self._execute(
-            "UPDATE jobs SET status = ?, result = ?, failure_class = ?, error = ?, compiles = ?, finished = ? "
-            "WHERE id = ? AND status = ? RETURNING id",
-            (status, result, failure_class, error, compiles, time.time(), job_id, RUNNING))
+            "UPDATE jobs SET status = ?, result = ?, failure_class = ?, error = ?, compiles = ?, compile_seconds = ?, "
+            "finished = ? WHERE id = ? AND status = ? RETURNING id",
+            (status, result, failure_class, error, compiles, compile_seconds, time.time(), job_id, RUNNING))
         if not rows:
             raise RuntimeError(f"job {job_id} is not running; cannot mark it {status}")
 
@@ -447,14 +524,54 @@ class JobQueue:
 
     def purge(self, finished_before: float) -> int:
         """Delete every finished job that finished before `finished_before` (seconds since the
-        epoch), with its artifacts, but those submitted with `keep` (I-76); the number deleted.
-        One transaction, so no reader sees a job without its chunks. SQLite reuses the freed
-        pages; the file itself does not shrink."""
+        epoch), with its artifacts, and every comparison finished before it, but those submitted
+        with `keep` (I-76); the number of jobs deleted. One transaction, so no reader sees a job
+        without its chunks. SQLite reuses the freed pages; the file itself does not shrink."""
         where = f"status IN {_in(TERMINAL)} AND keep = 0 AND finished < ?"
         with self._transaction() as con:
             con.execute(f"DELETE FROM artifacts WHERE job_id IN (SELECT id FROM jobs WHERE {where})",
                         (finished_before,))
+            con.execute(f"DELETE FROM comparisons WHERE status = '{COMPARISON_DONE}' AND keep = 0 AND finished < ?",
+                        (finished_before,))
             return con.execute(f"DELETE FROM jobs WHERE {where}", (finished_before,)).rowcount
+
+    # --- comparisons ----------------------------------------------------------------------------
+
+    def submit_comparison(self, request: bytes, runs: str, *, keep: bool = False) -> str:
+        """Record a comparison (its HTTP body) and the runs it submitted (`runs`, JSON); its id."""
+        comparison_id = str(uuid.uuid4())
+        self._execute("INSERT INTO comparisons (id, request, status, runs, submitted, keep) VALUES (?, ?, ?, ?, ?, ?)",
+                      (comparison_id, bytes(request), COMPARISON_RUNNING, runs, time.time(), int(bool(keep))))
+        return comparison_id
+
+    def comparison(self, comparison_id: str) -> Optional["Comparison"]:
+        rows = self._execute(f"SELECT {_COMPARISON_COLUMNS} FROM comparisons WHERE id = ?", (comparison_id,))
+        return Comparison(*rows[0][:-2], cancel_requested=bool(rows[0][-2]), keep=bool(rows[0][-1])) if rows else None
+
+    def comparisons(self, limit: int = 100) -> list:
+        """The latest `limit` comparisons, newest first, without their requests and documents."""
+        columns = ", ".join("NULL" if c in ("request", "result") else c for c in _COMPARISON_COLUMNS.split(", "))
+        rows = self._execute(f"SELECT {columns} FROM comparisons ORDER BY seq DESC LIMIT ?", (limit,))
+        return [Comparison(*r[:-2], cancel_requested=bool(r[-2]), keep=bool(r[-1])) for r in rows]
+
+    def update_comparison_runs(self, comparison_id: str, runs: str) -> None:
+        """Replace a running comparison's runs (a run imported or submitted again)."""
+        self._execute("UPDATE comparisons SET runs = ? WHERE id = ? AND status = ?",
+                      (runs, comparison_id, COMPARISON_RUNNING))
+
+    def cancel_comparison(self, comparison_id: str) -> None:
+        self._execute("UPDATE comparisons SET cancel_requested = 1 WHERE id = ?", (comparison_id,))
+
+    def finish_comparison(self, comparison_id: str, runs: str, result: str) -> bool:
+        """Store a running comparison's runs and document, once; whether this call stored them."""
+        return bool(self._execute(
+            "UPDATE comparisons SET status = ?, runs = ?, result = ?, finished = ? WHERE id = ? AND status = ? "
+            "RETURNING id", (COMPARISON_DONE, runs, result, time.time(), comparison_id, COMPARISON_RUNNING)))
+
+    def reopen_comparison(self, comparison_id: str, runs: str) -> None:
+        """A finished comparison running again with `runs` (some submitted again): its document dropped."""
+        self._execute("UPDATE comparisons SET status = ?, runs = ?, result = NULL, finished = NULL, "
+                      "cancel_requested = 0 WHERE id = ?", (COMPARISON_RUNNING, runs, comparison_id))
 
 
 # --- the host's one engine worker ---------------------------------------------------------------

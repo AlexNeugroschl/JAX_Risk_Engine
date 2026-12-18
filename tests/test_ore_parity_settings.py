@@ -27,14 +27,15 @@ from engine.calibration.lgm import CalibrationError, SwapIndexConventions
 from engine.instruments.american_swaption import AmericanSwaptionConfig
 from engine.instruments.bermudan_swaption import BermudanSwaptionConfig, exercisable_dates, underlying_swap
 from engine.instruments.european_swaption import SwaptionConfig
+from engine.ore.market_risk import business_days_before
+from engine.ore.npv import ore_npv_run
 from engine.pricing.config import LgmSwaptionEngineConfig, PricingConfig
 from engine.pricing.cube import value_today
 from engine.risk.market import MarketRiskRequest, RateRiskFactors, historical_scenarios, run_market_risk
 from engine.risk.greeks.bump import SensitivityConfig, portfolio_sensitivities
 from engine.run import GreeksConfig
 from tests.support import portfolio as shared
-from tests.support.ore_market_risk_oracle import business_days_before, ore_market_risk_run
-from tests.support.ore_npv_oracle import ore_npv_run
+from tests.support.ore_market_risk_oracle import ore_market_risk_run
 from tests.support.ore_parity_matrix import cells
 from tests.support.ore_sensitivity_oracle import ore_sensitivity_run
 

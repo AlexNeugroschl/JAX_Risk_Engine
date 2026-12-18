@@ -89,6 +89,7 @@ served here?":**
 | `GET /runs/{run_id}` | below |
 | `POST /runs/{run_id}/cancel` | below |
 | `GET /runs/{run_id}/artifacts/{name}/{chunk}` | below |
+| `POST /comparisons`, `GET /comparisons[/{id}]`, `POST /comparisons/{id}/cancel`, `POST /comparisons/{id}/retry` | [Comparisons](#comparisons-post-comparisons) |
 
 **Removed on 2026-11-19:** the TraderX path's `/eod` routes (`/eod/price`, `/eod/capabilities`,
 `/eod/schemas/...`, `/eod/results/...`, `/eod/attempts/...`). TraderX submits through the run
@@ -188,8 +189,15 @@ have passed, so a client long-polls instead of sleeping.
 ```json
 {"run_id": "b3f1...", "kind": "run", "status": "done", "result": {"...": "RunResultSchema"},
  "error": null, "failure_class": null, "cancel_requested": false, "keep": false,
- "submitted": "2026-10-18T09:12:03.512+00:00", "started": "...", "finished": "..."}
+ "submitted": "2026-10-18T09:12:03.512+00:00", "started": "...", "finished": "...",
+ "submitted_at": 1792314723.512, "started_at": 1792314723.6, "finished_at": 1792314731.2,
+ "worker": "host:4242", "compiles": 41, "compile_seconds": 6.3, "origin": null}
 ```
+
+`submitted_at`, `started_at` and `finished_at` are the same times as seconds since the epoch;
+`worker` is the engine worker that ran it, `compiles` and `compile_seconds` the XLA programs it had
+to build and the time they took (what a comparison times a run by); `origin`, for a run a
+comparison copied from another host, where it ran.
 
 | `status` | Meaning | `result` | `error`, `failure_class` |
 |---|---|---|---|
@@ -383,6 +391,7 @@ Since 2026-10-04 (decision A-14):
 | `market` | `asof` (ISO date; every trade is valued on it); `currencies`: per currency a `discount_curve`, `index_curves` keyed by index name (`"USD-SIMINDEX-6M"`), and `swaption_vols` (ATM normal matrix: `option_tenors`, `swap_tenors`, `vols`); `fx_spots` keyed `"EURUSD"`; `equities`. Each curve is `{"times", "rates"}`: at least one pillar, as many rates as times, every value finite, times non-negative and strictly increasing (negative rates allowed), checked when built (I-103) |
 | `portfolio` | The trades, discriminated by `trade_type`: `swap`, `european_swaption`, `bermudan_swaption`, `american_swaption`, `bond`. Each names its `currency` and `index_tenor_months` and carries no model or curve. Swaptions take `settlement` (`Physical` or `Cash`) and `long_short` (`Long`, the default, or `Short`: ORE's `LongShort`) on a positive `notional`; a zero or negative option notional is a 400 naming the trade. `trade_id` on every trade or on none (none numbers them `trade-0`, `trade-1`, ...). Empty only when no analytic prices trades (calibration alone) |
 | `analytics` | What to compute, each once: `npv` (today's values), `exposure` (the simulation, the cube and the exposure profiles), `sensitivities` (Delta, Gamma, Vega, Theta), `market_risk` (VaR and ES), `calibration` (the cross-asset model's calibration per currency) |
+| `engine` | Who computes the run: `"jax"`, this engine (the default), or `"ore"`, ORE itself ([ORE as an engine](#ore-as-an-engine), decision A-30) |
 | `config` | How: one section per ORE file ([below](#config-one-section-per-ore-file)) |
 | `outputs` | How the result carries each large array ([below](#outputs)) |
 | `idempotency_key` | Optional: a retried submission with the same key and body is the same run ([idempotency](#idempotency)) |
@@ -628,6 +637,87 @@ Per-stage numerical product strategies, including residual terms, scaling, BF16
 padding, FP16 subnormal normalization and explicit FP8 algorithms, are configured
 through `config.precision.<stage>.product`. See [Selecting numerical experiments](numerical-experiments.md)
 for all fields, defaults, compatibility changes and worker compiler requirements.
+
+### ORE as an engine
+
+`"engine": "ore"` runs the request with ORE (`engine/ore`, decision A-30), the result in the same
+format. ORE runs `npv` (its NPV analytic), `market_risk` (its historical simulation VaR with trade
+P&L: any scenario set, historical or Monte Carlo, reaches ORE as a history whose moves are its
+shifts) and `exposure` (its EXPOSURE and PFE analytics, on its own paths, decision X-1), in
+float64 on a CPU, for one currency (USD) with one Ibor index. Refused at submission, naming what:
+`sensitivities` and `calibration`, any precision but the default, a GPU or TPU backend, more than
+one PFE quantile or replicate, `outputs.exercised`, and whatever ORE's translation cannot express
+(another currency, a European by Jamshidian, a market-risk trade past the curves).
+
+The engine worker runs an ORE job in a child process (ORE sets process-wide state and holds
+Python's lock for a whole run), JAX on the CPU and ORE's threads the host's logical CPUs; a cancel
+stops it at once. The result's `engine.name` is `"ore"`; its precision sections and standard errors
+are null (ORE reports none); `ore_inputs_sha256` fingerprints everything ORE was given, so a
+comparison can reuse the run as an oracle until our translation, the request or ORE changes.
+
+## Comparisons: `POST /comparisons`
+
+One call runs one portfolio as several variants and compares them against oracles before
+answering (`engine/api/comparisons.py`, decision A-31):
+
+```json
+{"request": { ...a run request... },
+ "variants": {"gpu32": {"backend": "gpu", "precision": {"profile": "float32"}},
+              "cpu64": {"backend": "cpu"},
+              "ore":   {"engine": "ore"}},
+ "oracles": ["ore", "cpu64"],
+ "repeats": 1,
+ "tolerance": {"rtol": 1e-4, "atol": 1e-8, "sampling_sigmas": 4.0},
+ "keep": false}
+```
+
+| Field | Meaning |
+|---|---|
+| `variants` | Name -> `engine` (`jax`/`ore`), `backend` (`default`/`cpu`/`gpu`/`tpu`) and `precision` (null: the request's). Each changes only those three; each run is an ordinary run with its own id and result. A run of ORE's is on a CPU |
+| `oracles` | Variant names, or earlier runs of this queue as `{"name", "run_id"}`; several allowed. Null: every variant that is the engine at the default precision (float64); with none, a 400. ORE is never added unasked |
+| `repeats` | More runs of each variant after the first (which compiles), timed apart |
+| `tolerance` | `rtol` and `atol` of an exact reading, `sampling_sigmas` of a sampling reading |
+| `keep` | Keep the comparison and its runs whatever the retention period |
+
+**Hosts.** `JAX_RISK_BACKENDS` (a JSON object, backend -> base URL of that host's API, e.g.
+`{"gpu": "http://10.0.0.5:8000"}`) says where each backend's runs go; a backend it does not name,
+and `default`, run on this API's own queue. Every run is submitted at once: runs on different
+hosts may overlap, and each host's worker runs its queue one job at a time. A run of another host
+that finished is copied into this queue with its artifacts and timing (its `origin` names where it
+ran), since a cloud host may be deleted after.
+
+**Checked before any run** (a 400 naming what, nothing submitted): each variant's run as its
+engine would check it; each oracle a variant or a done earlier run; an earlier run of the same
+request (it may differ only in engine, precision and execution) and not stale: an ORE run whose
+inputs for this request fingerprint otherwise (our translation, the request or ORE changed), or an
+engine run of other source files, jax or jaxlib.
+
+**`GET /comparisons/{id}[?wait=N]`** answers each run's status (`pending`, `running`, `done`,
+`failed`, `interrupted`, `cancelled`, or `unreachable` while its host does not answer) and, once
+every run is finished, `result`, the comparison document:
+
+| Field | Meaning |
+|---|---|
+| `problems` | First: runs not done (with the reason), pairs with figures outside tolerance (the worst named), formats emulated rather than native |
+| `warnings` | The results' own warnings (accuracy evidence, small tails, ...), each once with the variants whose results carry it |
+| `variants` | Per variant: its runs (host, ids, status; `queue_seconds`, `run_seconds`, `compiles`, `compile_seconds` as its host's worker measured them), `timing` (first run, warm median, the seconds a speedup reads), its engine's identity, devices and products |
+| `accuracy` | Per variant against each oracle: every figure both have (`npv`, `trades/<id>/npv`, `market_risk/...` VaR, ES, P&L, `exposure/...` profiles and cube, Greeks), each with its reading and verdict; the worst relative error, the worst standard errors, and for market risk the P&L attribution test (decision A-11's thresholds) |
+| `speedups` | Per variant against each oracle: the oracle's seconds over the variant's, both runs' hardware named |
+
+A figure is read **exactly** (largest difference within `atol + rtol * max |oracle|`) when the two
+runs saw the same scenarios or paths: any two runs of one engine, and every figure but exposure's
+of two engines. Exposure's figures of two different engines are read by **sampling error**: each
+draws its own paths (X-1), so the difference at each date over the combined Monte Carlo standard
+error must be within `sampling_sigmas`. The engine reports the standard errors of EPE and ENE
+(`epe_standard_error`, `ene_standard_error`); ORE reports none and is taken to have the engine's at
+the same path count. A figure with no standard error on either side (PFE, the cube) is reported,
+unjudged. Nothing is withheld for being inaccurate.
+
+`POST /comparisons/{id}/cancel` cancels every unfinished run (an unreachable host's run counts as
+cancelled) and the comparison completes with the runs that finished; `POST
+/comparisons/{id}/retry` submits again each run that failed, was interrupted or cancelled, or whose
+host cannot be reached, and the document is rebuilt when they finish. `GET /comparisons` lists the
+latest comparisons.
 
 ## The result: `RunResultSchema`
 

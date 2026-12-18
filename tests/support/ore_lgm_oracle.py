@@ -3,7 +3,7 @@ ORE's own Bermudan/American swaption engine, run in-process: the reference
 `engine.pricing.lgm_grid` is validated against (tests/test_ore_lgm_parity.py).
 
 Test tooling, not a pricer: the engine never imports it. Each call runs a full `OREApp`
-(about a second) over the in-memory inputs of `tests.support.ore_inputs`, which describes what
+(about a second) over the in-memory inputs of `engine.ore.inputs`, which describes what
 is built and the process-wide state it changes.
 
 `NumericLgmMultiLegOptionEngine` has no SWIG constructor, so it is reached the way ORE users
@@ -25,9 +25,9 @@ import ORE
 
 from engine.market_data.market import SwaptionVolSurface
 from engine.models.lgm import Sigma
-from tests.support.ore_inputs import (  # noqa: F401  (re-exported: the tests import them from here)
+from engine.ore.inputs import (  # noqa: F401  (re-exported: the tests import them from here)
     PLACEHOLDER_VOLS, OreCalibration, OreCurves, OreDiscountCurves, OreFdSolver, OreLgmEngine, fixing_lines,
-    index_name, inputs, market_lines, portfolio_xml, pricingengine_xml, report_columns, run_app, swaption_trade_xml,
+    index_name, inputs, portfolio_xml, pricingengine_xml, report_columns, run_app, swaption_trade_xml,
 )
 
 
@@ -95,8 +95,7 @@ def ore_lgm_swaption_npv(
                           calibration=calibration, fd_solver=fd_solver)
     trade = swaption_trade_xml("T", swap, notional, fixed_rate, payer, floating_spread, index, style, exercise_dates,
                                mid_coupon_exercise, settlement=settlement, long_short=long_short)
-    parameters = inputs(evaluation_date, index, curves, vols, pricingengine_xml(engine), portfolio_xml([trade]))
+    parameters = inputs(evaluation_date, index, curves, vols, pricingengine_xml(engine), portfolio_xml([trade]),
+                        fixings=fixing_lines(index, fixings))
     parameters.insertAnalytic("NPV")
-    app = run_app(parameters, evaluation_date, market_lines(evaluation_date, curves, vols),
-                  fixing_lines(index, fixings), "npv")
-    return OreLgmResult(npv=float(report_columns(app, "npv")["NPV"][0]))
+    return OreLgmResult(npv=run_app(parameters, "npv", lambda app: float(report_columns(app, "npv")["NPV"][0])))

@@ -11,7 +11,19 @@ decisions A-2, A-14). One request for every analytic (I-87):
     GET  /runs/{run_id}/artifacts/{name}/{chunk}
                                      one chunk of an array the request asked for by reference
     GET  /config/defaults            the whole `config` with every default, to copy and edit
+    GET  /precision/formats          the precision each comparison format names (float64, float32,
+                                     bfloat16, ..., float8_e5m2), to use as a variant's
     GET  /health, GET /version       the API process and its engine worker; the engine's identity
+
+    POST /comparisons                one portfolio as several variants (engine, backend, precision),
+                                     each run on a host of its backend, compared against oracles
+                                     (`engine.api.comparisons`, decision A-31); 202 with its id
+    GET  /comparisons[/{id}[?wait=N]]
+                                     the latest comparisons; one's runs and, once done, its document
+    GET  /comparisons/{id}/request   the comparison's request as it was submitted
+    POST /comparisons/{id}/cancel    cancel its unfinished runs; it completes with what it has
+    POST /comparisons/{id}/retry     submit again its runs that failed, were interrupted or cancelled,
+                                     or whose host cannot be reached
 
 A submission is validated synchronously, without JAX work (`RunRequestSchema.check`: a refusal is
 a 400 naming its field, and no run is created), then its body is written as received to the
@@ -39,15 +51,19 @@ import jax
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from starlette.concurrency import run_in_threadpool
 
+from engine.api.comparisons import (
+    ComparisonRequestSchema, Comparisons, LocalHost, backend_hosts, status_document, wait as wait_for_comparison,
+)
 from engine.api.job_queue import (
     CANCELLED, DONE, PENDING, RUN, TERMINAL, IdempotencyConflict, Job, JobQueue, default_queue_path, lock_owner,
     same_queue, worker_lock_path,
 )
-from engine.api.requests import RunRequestConfigSchema, RunRequestSchema
+from engine.api.requests import PrecisionSchema, RunRequestConfigSchema, RunRequestSchema
 from engine.api.results import (
     EngineIdentitySchema, HealthSchema, RunStatusSchema, VersionSchema, WorkerHealthSchema, iso_time,
 )
 from engine.api.supervisor import EXTERNAL, SPAWN, WorkerSupervisor, host_conflict, worker_mode
+from engine.precision import COMPARISON_FORMATS, format_precision
 from engine.run import engine_identity
 
 router = APIRouter()
@@ -62,6 +78,7 @@ _QUEUE: Optional[JobQueue] = None
 _LOCK_PATH = None
 _MODE: Optional[str] = None
 _SUPERVISOR: Optional[WorkerSupervisor] = None
+_COMPARISONS: Optional[Comparisons] = None
 _CONFIGURING = threading.Lock()  # the first requests may arrive together, on the thread pool
 
 #: What a refusal of the engine's own validation raises: a 400 naming the field.
@@ -74,12 +91,15 @@ def configure_jobs(queue_path=None, mode: Optional[str] = None, lock_path=None) 
     lock `lock_path` (default: `JAX_RISK_WORKER_LOCK`, else the temp directory), stopping a worker
     this process started for a previous queue. Called on first use; tests call it with a queue
     and a lock of their own."""
-    global _QUEUE, _LOCK_PATH, _MODE, _SUPERVISOR
+    global _QUEUE, _LOCK_PATH, _MODE, _SUPERVISOR, _COMPARISONS
     shutdown_worker()
     _QUEUE = JobQueue(queue_path if queue_path is not None else default_queue_path())
     _LOCK_PATH = lock_path if lock_path is not None else worker_lock_path()
     _MODE = mode or worker_mode()
     _SUPERVISOR = WorkerSupervisor(_QUEUE, lock_path=_LOCK_PATH) if _MODE == SPAWN else None
+    queue, lock = _QUEUE, _LOCK_PATH
+    _COMPARISONS = Comparisons(LocalHost(queue, _ensure_worker, lambda: host_conflict(queue.path, lock)),
+                               backend_hosts())
     return _QUEUE
 
 
@@ -89,6 +109,13 @@ def job_queue() -> JobQueue:
             if _QUEUE is None:
                 configure_jobs()
     return _QUEUE
+
+
+def comparisons() -> Comparisons:
+    """This API's comparisons (`engine.api.comparisons`), on its queue and the hosts of
+    `JAX_RISK_BACKENDS`."""
+    job_queue()
+    return _COMPARISONS
 
 
 def worker_supervisor() -> Optional[WorkerSupervisor]:
@@ -160,6 +187,14 @@ def config_defaults() -> RunRequestConfigSchema:
     return RunRequestConfigSchema()
 
 
+@router.get("/precision/formats")
+def precision_formats() -> dict:
+    """The precision each comparison format names (`engine.precision.format_precision`): float64 the
+    default, any other float32 throughout with pricing's products in the format."""
+    return {name: PrecisionSchema.from_dataclass(format_precision(name)).model_dump(mode="json")
+            for name in COMPARISON_FORMATS}
+
+
 # --- runs ---------------------------------------------------------------------------------------
 
 @router.post("/runs", status_code=status.HTTP_202_ACCEPTED)
@@ -222,7 +257,9 @@ def _status(job: Job, error: Optional[str] = None) -> RunStatusSchema:
     return RunStatusSchema(run_id=job.id, kind=job.kind, status=job.status, error=error,
                            failure_class=job.failure_class, cancel_requested=job.cancel_requested, keep=job.keep,
                            submitted=iso_time(job.submitted), started=iso_time(job.started),
-                           finished=iso_time(job.finished))
+                           finished=iso_time(job.finished), submitted_at=job.submitted, started_at=job.started,
+                           finished_at=job.finished, worker=job.worker, compiles=job.compiles,
+                           compile_seconds=job.compile_seconds, origin=job.origin)
 
 
 @router.post("/runs/{run_id}/cancel", response_model=RunStatusSchema)
@@ -251,3 +288,71 @@ def get_artifact_chunk(run_id: str, name: str, chunk: int) -> Response:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"run {run_id} has no chunk {chunk} of an artifact {name!r}")
     return Response(content=data, media_type="application/octet-stream")
+
+
+# --- comparisons --------------------------------------------------------------------------------
+
+@router.post("/comparisons", status_code=status.HTTP_202_ACCEPTED)
+async def submit_comparison(request: ComparisonRequestSchema, http_request: Request) -> dict:
+    """Run one portfolio as several variants and compare them against oracles
+    (`engine.api.comparisons`): checked whole first (a refusal is a 400 naming what, and no run is
+    submitted), then every run submitted to a host of its backend; 202 with the `comparison_id`."""
+    body = await http_request.body()
+    return {"comparison_id": await run_in_threadpool(_submit_comparison, request, body)}
+
+
+def _submit_comparison(request: ComparisonRequestSchema, body: bytes) -> str:
+    try:
+        return comparisons().submit(request, body)
+    except _REFUSALS as exc:
+        raise _refused(exc) from exc
+    except OSError as exc:  # a host that does not answer
+        raise _refused(exc, status.HTTP_503_SERVICE_UNAVAILABLE) from exc
+
+
+@router.get("/comparisons")
+def list_comparisons(limit: int = Query(100, ge=1, le=1000)) -> list:
+    """The latest comparisons, newest first: each one's id, status and times."""
+    return [{"comparison_id": c.id, "status": c.status, "submitted_at": c.submitted, "finished_at": c.finished,
+             "keep": c.keep} for c in job_queue().comparisons(limit)]
+
+
+@router.get("/comparisons/{comparison_id}")
+def get_comparison(comparison_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_WAIT_SECONDS)) -> dict:
+    """The comparison: each run's status, and its document once every run is finished; with
+    `wait`, the answer comes once it is done or `wait` seconds have passed."""
+    row = wait_for_comparison(lambda: comparisons().advance(comparison_id), wait)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown comparison_id: {comparison_id}")
+    return status_document(row)
+
+
+@router.get("/comparisons/{comparison_id}/request")
+def get_comparison_request(comparison_id: str) -> Response:
+    """The comparison's request as it was submitted (its body, byte for byte)."""
+    row = job_queue().comparison(comparison_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown comparison_id: {comparison_id}")
+    return Response(content=row.request, media_type="application/json")
+
+
+@router.post("/comparisons/{comparison_id}/cancel")
+def cancel_comparison(comparison_id: str) -> dict:
+    """Cancel the comparison's unfinished runs; it completes with the runs that finished."""
+    row = comparisons().cancel(comparison_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown comparison_id: {comparison_id}")
+    return status_document(row)
+
+
+@router.post("/comparisons/{comparison_id}/retry")
+def retry_comparison(comparison_id: str) -> dict:
+    """Submit again the comparison's runs that failed, were interrupted or cancelled, or whose host
+    cannot be reached; its document is rebuilt once they finish."""
+    try:
+        row = comparisons().retry(comparison_id)
+    except _REFUSALS as exc:
+        raise _refused(exc) from exc
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown comparison_id: {comparison_id}")
+    return status_document(row)

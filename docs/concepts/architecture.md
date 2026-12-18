@@ -65,6 +65,12 @@ JAX_Risk_Engine/
 │   └── demo_scenarios.py                 The shared demo/test market and simulation
 │                                         (dataclasses and their HTTP JSON)
 ├── docs/                                 Organized by topic (you are here)
+├── ui/                                   The UI (uvicorn ui.app:app): the engine's API, the
+│                                         portfolio routes (saved, and the dataset generator's)
+│                                         and the page (static, no build step); a client of the API
+├── benchmarks/                           The benchmark (benchmarks/comparison.py, a client of
+│                                         POST /comparisons), the golden snapshot, the suite runner
+├── dataset/                              The synthetic dataset generator (python -m dataset)
 ├── compliance/decisions.md             The owner's dated decisions on how the engine is
 │                                         configured, and the differences from ORE
 ├── engine/                             Subpackages only (I-92; tests/test_import_layering.py),
@@ -178,16 +184,27 @@ JAX_Risk_Engine/
 │   │   │                                 (unique trade ids)
 │   │   ├── pipeline.py                   The pipeline: calibrate the CAM, simulate, value,
 │   │   │                                 exposure, Greeks; validate_request
-│   │   ├── identity.py                   The engine's identity on every result (revision,
-│   │   │                                 jax, jaxlib and ORE versions)
+│   │   ├── identity.py                   The engine's identity on every result (who, revision,
+│   │   │                                 source fingerprint, jax, jaxlib and ORE versions)
 │   │   └── trace.py                      phase() -- the TraceAnnotation/named_scope pair
 │   │                                     that labels each stage on a trace, and the phase
 │   │                                     boundaries a cancelled run stops at
+│   ├── ore/                              ORE as an engine (decision A-30): a run request with
+│   │   │                                 engine "ore" computed by ORE, in the engine's result
+│   │   ├── run.py                        validate, run and fingerprint a request for ORE
+│   │   ├── inputs.py                     ORE's inputs as data (OreInputs), applied when run
+│   │   ├── npv.py, market_risk.py,       ORE's NPV, historical simulation VaR and exposure
+│   │   │   exposure.py                   analytics (the parity tests' oracles build on them)
 │   └── api/                              FastAPI HTTP boundary -- TWO separate contracts
 │       ├── app.py                        FastAPI app factory, mounting both routers
 │       ├── routes.py                     /health, /version, /config/defaults; the run
 │       │                                 request (async): POST /runs, GET /runs/{id}
-│       │                                 (?wait=), its cancel and its artifact chunks
+│       │                                 (?wait=), its cancel and its artifact chunks; the
+│       │                                 comparisons (POST /comparisons, ...)
+│       ├── comparisons.py                One portfolio as variants on hosts of their backends,
+│       │                                 compared against oracles (decision A-31)
+│       ├── compare.py                    Two results' figures read against each other: exactly,
+│       │                                 or by sampling error
 │       ├── requests.py                   The run request and the wire forms it shares
 │       │                                 (curves, precision); refuses unknown fields
 │       ├── results.py                    The run's result, the precision report, status,
@@ -408,7 +425,7 @@ The engine never imports it. The demos, run as scripts from `demos/`, import it 
 ## ORE as a dependency
 
 [ORE (Open Source Risk Engine)](https://www.opensourcerisk.org/) shows up in this codebase
-in two different roles, and it's important to keep them distinct:
+in three roles, and it's important to keep them distinct:
 
 1. **As a design reference.** Every formula in this engine was checked against ORE's actual
    behavior — either by reading ORE's own C++ source (`reference/ORE`) or Python bindings
@@ -424,6 +441,13 @@ in two different roles, and it's important to keep them distinct:
 
 Pricing any real trade therefore needs ORE installed, as does whatever machine serves the
 pricing endpoint.
+
+3. **As an engine a run can choose** (decision A-30, `engine/ore`). A run request with
+   `"engine": "ore"` is computed by ORE itself (its NPV, historical simulation VaR and exposure
+   analytics), its result in the engine's format, so the comparison call (`POST /comparisons`,
+   decision A-31) reads the engine against ORE figure by figure. The engine worker runs it in a
+   child process: ORE sets process-wide state and holds Python's lock for a whole run. The parity
+   tests' oracles build on the same translation.
 
 ## Adjustable precision
 

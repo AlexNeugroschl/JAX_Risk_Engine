@@ -41,33 +41,16 @@ def _mix(text: str) -> dict:
 
 
 def cmd_build(args):
-    from dataset import market, request, trades
+    from dataset import request
+    from dataset.build import build
 
-    # What the book holds: exact numbers, or a total in the market's proportions.
-    if args.mix is not None:
-        holds = {"mix": args.mix}
-    else:
-        holds = {"trades": 1000 if args.trades is None else args.trades}
-        holds.update({k: getattr(args, k) for k in ("products", "styles") if getattr(args, k) is not None})
-    spec = trades.BookSpec(**holds, seed=args.seed, currencies=args.currencies, max_age_years=args.max_age_years,
-                           termination_rate=args.termination_rate, counterparties=args.counterparties)
-    days = trades.history_days(args.max_age_years)
-    if "market_risk" in args.analytics:
-        days = max(days, request.RISK_HISTORY_DAYS + request.RISK_HORIZON_DAYS)
-    today = market.simulate(args.asof, args.seed, args.state, days)
-    books = trades.generate(spec, today)
-    settings = {"asof": args.asof, "state": args.state, "seed": args.seed, "trades": spec.trades,
-                "currencies": list(spec.currencies),
-                **({"mix": dict(spec.mix)} if spec.mix is not None else
-                   {"products": list(spec.products), "styles": dict(spec.styles)}),
-                "max_age_years": spec.max_age_years, "termination_rate": spec.termination_rate,
-                "counterparties": spec.counterparties,
-                "analytics": list(args.analytics), "samples": args.samples}
-    size = (str(spec.trades) if spec.mix is None else
-            "_".join(f"{kind.split('_')[0]}{count}" for kind, count in spec.mix.items()))
-    name = args.name or f"{size}_{args.state}_seed{args.seed}"
-    target, manifest = request.write(name, today, books, args.analytics, args.samples, settings,
-                                     Path(args.out) if args.out else None)
+    built = build(trades=args.trades, mix=args.mix, products=args.products, styles=args.styles,
+                  analytics=args.analytics, state=args.state, asof=args.asof, seed=args.seed,
+                  counterparties=args.counterparties, max_age_years=args.max_age_years,
+                  termination_rate=args.termination_rate, currencies=args.currencies, samples=args.samples,
+                  name=args.name)
+    target, manifest = request.write(built.name, built.market, built.books, args.analytics, args.samples,
+                                     built.settings, Path(args.out) if args.out else None)
     print(f"{target}: {len(manifest['requests'])} request(s), {json.dumps(manifest['book']['by_product'])}")
 
 

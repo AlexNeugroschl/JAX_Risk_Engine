@@ -1,36 +1,38 @@
-# API and precision comparison
+# Benchmarks and precision comparisons
 
-## End-to-end API comparison (default)
+## The benchmark: through the API, against ORE
 
-The default benchmark measures the system as a client uses it: start a wall clock
-immediately before `POST /runs`, poll for completion, retrieve the numerical result
-and every requested P&L artifact chunk, then stop. Both implementations use real
-loopback HTTP, the production routes, and the durable job queue. JAX uses the normal
-engine worker; ORE uses a benchmark-only CPU worker behind the same API. No production
-pricing implementation or API selection setting changes.
-
-From the pinned environment, with the API and development dependencies installed:
+The benchmark measures the system as it is meant to run: through the API, each figure read
+against ORE and against the engine's own float64 by the API itself. Each workload, count and seed
+is one comparison call (`POST /comparisons`, decision A-31): the workload's run request once,
+a variant per backend and format, and ORE, each an ordinary run on a host of its backend.
 
 ```powershell
-.venv/Scripts/python.exe -m benchmarks.comparison --out output/comparison/api `
-  --backends ore cpu --formats float64 float32 --paths 128 512 --repeats 3
+.venv/Scripts/python.exe -m benchmarks.comparison --out output/comparison/smoke `
+  --workloads comparison_single comparison_portfolio --paths 128 `
+  --variants cpu:float64 cpu:float32 --ore
 ```
+
+Without `--api URL` the command starts an API on this machine (its job queue `--queue`, by default
+in `--out`; its worker's CPU split into `--cpu-devices` devices, 8 by default). Runs for a GPU or
+TPU go to the host the API's `JAX_RISK_BACKENDS` names for that backend (`{"gpu":
+"http://<h100>:8000"}`); the rest run on the API's own queue.
 
 ### What is compared
 
-**Devices** (`--backends`): `ore`, the ORE baseline on a CPU, its trades split over ORE's own threads
-(`--ore-threads`, every logical CPU by default; the same numbers as on one), and the engine on `cpu`, `gpu` (optionally
-`--expected-gpu H100`) and `tpu`. All by default; a device the machine does not have is reported
-unmeasured.
+**Variants** (`--variants backend:format ...`): the engine on `cpu`, `gpu` or `tpu`, each in a
+format. `float64` is the engine's reference; every other format is float32 throughout, with the
+matrix products of pricing in the named format: `float32`, `bfloat16_3x` (three passes),
+`bfloat16`, `float16`, `float8_e4m3fn`, `float8_e5m2`, each one pass per product, FP16 and FP8
+operands scaled into range by powers of two (`ProductOptions.single`). Nothing in these names
+float64, so every device is asked the same arithmetic and such a run turns JAX's 64-bit mode off
+(I-130). `tpu:float64` is reported unsupported (a TPU has no float64 units). The document says
+whether a device ran a format natively or emulated it; an emulated row is accuracy evidence,
+never speed evidence. **ORE** (`--ore`): ORE as an engine (decision A-30) on a CPU, its trades split
+over every logical CPU of its host.
 
-**Precision** (`--formats`). `float64` is the engine's reference run, on a CPU or a GPU; a TPU has no
-float64 and its row says so. Every other row is float32 throughout, with the matrix products of
-pricing in the named format: `float32`, `bfloat16_3x` (three passes), `bfloat16`, `float16`,
-`float8_e4m3fn`, `float8_e5m2`. Each is one pass per product, with FP16 and FP8 operands scaled into
-range by powers of two (`ProductOptions.single`). Nothing in these rows names float64, so the same
-arithmetic is asked of every device, and such a run turns JAX's 64-bit mode off: none can slip in
-(I-130). The report says whether the device ran a format natively or emulated it; an
-emulated row is accuracy evidence, never speed evidence.
+**Oracles**: ORE (a variant, or an earlier run, `--ore-from`) and the engine's float64 on a CPU
+(`cpu:float64`, when it is a variant). Each variant is read against each.
 
 **Workloads** (`--workloads`):
 
@@ -54,129 +56,78 @@ every later version prices the same trades. The [dataset generator](../dataset/R
 python -m dataset build --mix american=100 --currencies USD --analytics market_risk
 ```
 
-Its scenarios are 10-day Monte Carlo moves with the covariance of the book's own 500-day history, so
-any count and any number of seeds can be drawn. The exposure workload's model is the dataset
-generator's for an exposure run (`dataset.request`: reversion 0.03, a coterminal basket to ten
-years, the options' swap index) on the generator's dates to the book's last maturity, 13 dates to 50 years. Its calibration tolerance is 1e-3 for ORE and the
-engine alike: the engine fits every basket to rounding, but ORE's optimizer stops up to a few 1e-4
-short on a nearly worthless swaption, and at 1e-4 ORE then refuses the whole run.
+Market risk's scenarios are 10-day Monte Carlo moves with the covariance of the book's own 500-day
+history, sent as a synthetic history whose overlapping moves are them, so the engine and ORE revalue
+the same scenarios (research inputs, not observed history). The exposure workload's model is the
+dataset generator's for an exposure run (`dataset.request`: reversion 0.03, a coterminal basket to
+ten years, the options' swap index) on the generator's dates to the book's last maturity, 13 dates to
+50 years, its calibration tolerance 1e-3 for ORE and the engine alike (the engine fits every basket
+to rounding, but ORE's optimizer stops up to a few 1e-4 short on a nearly worthless swaption, and at
+1e-4 ORE then refuses the whole run). No cube is returned: the profiles are compared.
 
 **Batch size** (`--batch-size`, 4,096 by default, a run's own default being 256): the scenarios
 revalued in one call. Each call has a fixed launch cost on an accelerator. An option takes fewer
-where its memory budget, an eighth of the device's memory, holds fewer. An exposure workload's paths
-are priced in blocks its memory budget sets.
+where its memory budget, an eighth of the device's memory, holds fewer.
 
-**CPU devices** (`--cpu-devices`, 8 by default, at most the logical CPUs): a CPU point's engine
-splits the CPU into that many devices and each job's scenarios or paths across them
-(`jax-risk-worker --cpu-devices`), as across an accelerator's devices. XLA runs one program on a
-few cores, so one device leaves most of a large CPU idle: a recalibrated American's 128 scenarios took
-6.8 s on one device and 3.4 s on 8 of a 24-thread CPU (2026-12-17). ORE's row uses `--ore-threads`.
+**Repeats** (`--repeats`, 1 by default): warm runs of each variant after its first, which compiles.
+The first run and the warm runs' median are both reported, as each host's worker measured them
+(queue wait, run time, compile time and count).
 
-### The ORE baseline, measured once
+### The ORE baseline, run once
 
-On `american_swaptions` ORE takes 0.1 to 0.45 s a trade and scenario on one
-thread: 128 scenarios took 527 s on 24 threads (2026-12-17, other work running), so about
-2.5 hours for 2,048 and most of a day for 16,384. Its result depends on the request and on ORE, not on the
-engine's version, so measure it once and join every later engine collection to it:
+On `american_swaptions` ORE takes 0.1 to 0.45 s a trade and scenario on one thread: 128 scenarios
+took 527 s on 24 threads (2026-12-17, other work running), so about 2.5 hours for 2,048. On
+`american_exposure` it took 0.46 s a trade and path over the 13 dates: an estimated 1 to 2 hours for
+the book at 2,048 paths on 24 threads. Its result depends on the request, our translation of it and
+ORE, not on the engine, so it is run once, kept, and named as the oracle of later collections on the
+same API:
 
 ```bash
-python -m benchmarks.comparison --workloads american_swaptions --paths 2048 --seeds 1 --repeats 1 \
-  --backends ore --timeout 43200 --out output/comparison/ore-american
-python -m benchmarks.comparison --workloads american_swaptions --paths 2048 --seeds 1 \
-  --backends gpu --expected-gpu H100 --out output/comparison/h100-american
-python -m benchmarks.comparison --merge output/comparison/ore-american output/comparison/h100-american \
-  --out output/comparison/american
+python -m benchmarks.comparison --api http://127.0.0.1:8000 --out output/comparison/ore-american \
+  --workloads american_swaptions american_exposure --paths 2048 --seeds 1 2 3 --variants cpu:float64 --ore
+python -m benchmarks.comparison --api http://127.0.0.1:8000 --out output/comparison/h100-american \
+  --workloads american_swaptions american_exposure --paths 2048 --seeds 1 2 3 \
+  --variants gpu:float64 gpu:float32 gpu:bfloat16 gpu:float8_e4m3fn --ore-from output/comparison/ore-american \
+  --expected-gpu H100
 ```
 
-The join requires the same requests and the same ORE version, and that all the engine's points come
-from one source tree. For 16,384 scenarios, use the engine's own float64 run as the reference
-(`--transport direct`) once it matches ORE at 2,048.
-
-On `american_exposure` ORE took 0.46 s a trade and path on one thread over the 13 dates, and its
-threads split the trades (4 threads ran 4 trades twice as fast as one, the same numbers): an
-estimated 1 to 2 hours for the book at 2,048 paths on 24 threads. Measure it once the same way
-(`--workloads american_exposure --backends ore`). ORE draws its own paths (decision X-1), so an exposure
-row's accuracy is read against the engine's float64 CPU run on the same paths, and its netting-set
-EPE's difference from ORE's, a sampling difference, is shown beside it ("EPE vs ORE"). On 4 of the
-Americans at 2,048 paths the engine's EPE was ORE's at 512 within that difference.
-
-Until 2026-12-17 every recalibrated scenario built its own `[301, 301]` rollback operator and used it
-once: 128 scenarios of the American book took 27 minutes in float64 on the engine's CPU. Interpolated
-as ORE does (A-29) and on 8 CPU devices, one American's 128 scenarios take about 3 s.
-
-Each implementation/device/format/count gets a fresh API and worker, an isolated queue,
-and its own logs. Startup and device discovery finish before measurement. The engine's **first
-job** includes request validation, queueing, lazy job initialization/compilation, pricing,
-aggregation and result serialization/retrieval. **Repeats** submit new jobs on that same
-worker: `--repeats` per seed, with no idempotency cache or extra warm-up valuation.
-The default seeds are 1/2/3; one is enough to match ORE, three are needed for Basel's sampling-error
-rule. First-job time is not a process-startup measurement. ORE compiles nothing, so it has repeats only.
-
-`--output artifact` is the default; downloads and hash verification are timed.
-`--output inline` instead includes numerical results in the JSON response. Both sides
-use the same output mode. Saving snapshots and writing reports happen after the clock
-stops. API totals intentionally include overhead and any repeated compilation; raw
-compile counts remain available for explaining those times. Per-component profiling is
-not required to collect this benchmark.
-
-Common inputs are prepared before submission on CPU. The campaign's Sobol curve shocks
-are represented as a synthetic history whose overlapping horizon moves reproduce those
-shocks (to floating-point rounding). This lets both the public JAX API and ORE's native
-`HISTSIM_VAR` analytic consume identical factor-history inputs. These are research fixtures,
-not observed historical data. Submitted bodies are saved in each point's `requests.json`.
-
-ORE executes **one valuation per scenario**, requesting NPV and trade-level historical P&L.
-Up to 4096 scenarios fit in one OREApp; larger requests use disjoint native batches to
-avoid exhausting QuantLib's historical date range. Batch setup is timed, base NPVs are
-requested only on the first batch, and `ore_app_runs` records the number of native runs.
-Dates label only these synthetic windows; they do not change the valuation date.
-The base NPVs and trade P&Ls are reused to calculate portfolio P&L and ORE `RiskStatistics`
-VaR/ES. The correctness oracle's second, portfolio-report execution is not performed.
-The ES definition therefore matches the JAX engine's `RiskStatistics` convention.
-JAX additionally computes its normal uncertainty diagnostics; the ORE adapter does not.
-Only the common base/scenario PV, trade/portfolio P&L and VaR/ES outputs are compared.
+The API refuses an earlier ORE run that is stale (ORE would be given other inputs for the request
+now: our translation, the request or ORE's version changed), and the benchmark then fails by name;
+run ORE again. Three seeds are needed for decision A-11's Basel reading; one is enough to match ORE.
 
 ### Reading the report
 
-`report.md` and `comparison.json` show, for every point, the first-job time, the repeats' median, the
-speedup over ORE, and the accuracy beside it. **Nothing is withheld for being inaccurate**:
+`report.md` lists problems first (runs that did not finish, figures outside tolerance, formats
+emulated, the results' warnings), then per workload, count and variant across the seeds: the
+devices and products, the first and warm times, and against ORE and against the engine's float64
+on a CPU the verdict, the worst error and the speedup. **Nothing is withheld for being inaccurate.**
 
-- **VaR/ES error** and **P&L error**: the largest over seeds and figures (and scenarios), relative to ORE.
-- **Matches ORE**: every output within `--rtol` (1e-4) and `--atol`. A `float64` run must; the command
-  exits 1 when one does not.
-- **Basel** (decision A-11), the standard for the lower precisions: the P&L attribution test
-  green against ORE at every seed, and the VaR and ES errors at most 1% of the figures' own sampling
-  error, which needs three seeds.
+- **Exact readings** (two runs on the same scenarios or paths: the engine against itself, and market
+  risk and today's values against ORE): PASS within `--atol + --rtol * max |oracle|` (1e-8 and 1e-4),
+  the worst relative error shown. A float64 run must pass against ORE; the command exits 1 when one
+  does not.
+- **Sampling readings** (exposure against ORE: each engine draws its own paths, X-1): the worst
+  difference in Monte Carlo standard errors, PASS within 4.
+- **Basel** (decision A-11, market risk, three seeds or more): the P&L attribution test green against
+  ORE at every seed, and the VaR and ES errors' root mean square at most 1% of the figures' spread over
+  ORE's seeds.
 
-Speedup is the median ORE API time divided by the median candidate API time at the same scenario
-count. It is not an equal-accuracy estimate or an ORE GPU comparison. A point has none only when it failed, or when its inputs
-differ from ORE's. Hardware and library metadata, job ids, compile counts, failures, service logs
-and partial measurements are kept.
+Speedup is the oracle's seconds over the variant's (warm medians where there are warm runs), on the
+hardware each ran on, shown whatever the accuracy beside it. `comparison.json` keeps every
+comparison's document: each run's host, ids and timing, each figure's reading, the problems.
 
-Merge API collections without rerunning them:
+The command exits 1 when a comparison did not finish, a run did not run, a float64 run missed ORE,
+or (with `--expected-gpu`) a GPU variant ran on another GPU.
 
-```powershell
-.venv/Scripts/python.exe -m benchmarks.comparison --out output/comparison/api-joined `
-  --merge output/comparison/api
-```
+## The precision study per device
 
-## Direct precision comparison
-
-The original direct engine timing, precision/equal-accuracy reports, and their schema
-remain available with **`--transport direct`**. API and direct collections cannot be
-mixed. Independent reference seeds and equal-accuracy interpolation belong to direct
-mode; the API report compares matched outputs with ORE instead.
-
-The formats and workloads are the API comparison's. Supported GPU formats request native arithmetic
-by default. `--gemm auto` preserves the inherited emitter for every format. Use `--gemm default` and
-`--gemm cublas` for explicit emitter comparisons; process flags remain in the evidence. No format
-silently selects a different emitter.
-`--expected-gpu H100` refuses a different GPU model.
-
-Independent reference seeds can be collected alongside matched-path references:
+The direct study, without the API: each case of a comparison workload timed in a fresh process per
+device, format and count, its errors against the engine's float64 on the same paths and against
+independent float64 reference seeds, with equal-accuracy interpolation
+(`tests.support.device_timing`, beside the precision harness's `tests.support.precision_timing`):
 
 ```bash
-python -m benchmarks.comparison --transport direct --out output/comparison/h100 --backends cpu gpu \
+python -m tests.support.device_timing --out output/device-timing/h100 --backends cpu gpu \
   --expected-gpu H100 --formats float64 float32 float16 float8_e4m3fn float8_e5m2 \
   --paths 16384 65536 262144 \
   --seeds 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
@@ -186,8 +137,9 @@ python -m benchmarks.comparison --transport direct --out output/comparison/h100 
 
 Reference means, empirical SEs and count-to-count changes are retained. Where an independent
 reference's empirical SE is more than 10% of the target error, the speedup is shown and marked as
-not resolved by the reference. Increase reference counts/seeds until it is; a finite
-reference and an empirical SE do not supply a nominal confidence bound.
+not resolved by the reference. Supported GPU formats request native arithmetic by default.
+`--gemm auto` preserves the inherited emitter for every format; `--gemm default` and
+`--gemm cublas` select one explicitly, and process flags remain in the evidence.
 
 ## H100 native qualification
 
@@ -339,12 +291,12 @@ an ulp between machines or batch shapes, which the margin allows.
 `tests/test_snapshot_tool.py` runs one job and the comparison in the fast tier, so a change to
 the run API breaks the tool's test rather than the next verification.
 
-## Original bounded comparison and output contract
+## The device study's output contract
 
 Run from the checkout with the pinned environment in `constraints.txt`:
 
 ```powershell
-.venv/Scripts/python.exe -m benchmarks.comparison --transport direct --out output/comparison/local
+.venv/Scripts/python.exe -m tests.support.device_timing --out output/device-timing/local
 ```
 
 The defaults are a smoke study: 128 and 512 scenarios, seeds 1, 2 and 3, the single swap
@@ -388,7 +340,7 @@ Shock generation is FP64 on the CPU for every row, so each device gets the same 
 means the P&L's anchor plus reported P&L, not an independent FP64 today's PV. Greeks are not
 requested by these workloads.
 
-## Evidence and timing
+### The device study's evidence and timing
 
 - `report.md` joins named trade/portfolio errors, cold/compile/warm whole-job times,
   device allocator peaks, dispatch and equal-accuracy results.
@@ -432,14 +384,14 @@ relative equal-accuracy estimation unavailable; its absolute matched errors rema
 For meaningful timing, use more seeds and counts from 65,536 upward as memory permits:
 
 ```bash
-python -m benchmarks.comparison --transport direct --out output/comparison/research --backends cpu gpu \
+python -m tests.support.device_timing --out output/device-timing/research --backends cpu gpu \
   --paths 65536 131072 262144 --seeds 1 2 3 4 5 6 7 8
 ```
 
 Collections made on different machines can be joined without rerunning the engine:
 
 ```bash
-python -m benchmarks.comparison --transport direct --merge cpu-collection gpu-collection --out joined
+python -m tests.support.device_timing --merge cpu-collection gpu-collection --out joined
 ```
 
 Run the CPU reference in one collection (`--backends cpu`) and accelerators in another

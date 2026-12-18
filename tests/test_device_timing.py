@@ -1,11 +1,12 @@
-"""Comparison evidence must remain useful when runs fail or inputs are incompatible."""
+"""The per-device precision study (`tests.support.device_timing`): its evidence must remain useful when
+runs fail or inputs are incompatible."""
 import dataclasses
 import json
 
 import numpy as np
 import pytest
 
-from benchmarks.comparison import FORMATS, WORKLOADS, build_report, collect, compatible, load_points, main, markdown
+from tests.support.device_timing import FORMATS, WORKLOADS, build_report, collect, compatible, load_points, main, markdown
 from demos.benchmark_reporting import atomic_json, named_errors
 from engine.precision import ProductOptions, StagePrecision
 from tests.support.precision_campaigns import CAMPAIGNS, COMPARISON_CAMPAIGNS
@@ -156,7 +157,7 @@ def test_snapshot_path_cannot_escape_collection(tmp_path):
 
 
 def test_collection_retains_timeout_and_missing_rows(tmp_path, monkeypatch):
-    monkeypatch.setattr("benchmarks.comparison.launch_worker", lambda *args: 124)
+    monkeypatch.setattr("tests.support.device_timing.launch_worker", lambda *args: 124)
     collect(tmp_path, [32], [1, 2, 3], ["cpu"], ["float64"], ["comparison_single"], 1.)
     (row,) = load_points([tmp_path])
     assert row["status"] == "failed" and "124" in row["reason"]
@@ -186,7 +187,7 @@ def test_merge_refuses_duplicate_and_tampered_results(tmp_path):
 
 
 @pytest.mark.parametrize("arguments", [
-    ["--seeds", "1", "1", "2"], ["--transport", "direct", "--seeds", "1", "2"], ["--seeds", "-1", "2", "3"],
+    ["--seeds", "1", "1", "2"], ["--seeds", "1", "2"], ["--seeds", "-1", "2", "3"],
     ["--paths", "33"], ["--paths", "64"], ["--paths", "128", "128"], ["--rtol", "nan"], ["--atol", "-1"],
     ["--timeout", "0"], ["--formats", "float64", "float64"]])
 def test_invalid_requests_fail_before_launch(tmp_path, arguments):
@@ -198,7 +199,7 @@ def test_invalid_requests_fail_before_launch(tmp_path, arguments):
 
 def test_a_tpu_float64_point_is_reported_unsupported_without_a_launch(tmp_path, monkeypatch):
     launched = []
-    monkeypatch.setattr("benchmarks.comparison.launch_worker", lambda command, *args: launched.append(command) or 1)
+    monkeypatch.setattr("tests.support.device_timing.launch_worker", lambda command, *args: launched.append(command) or 1)
     collect(tmp_path, [32], [1, 2, 3], ["tpu"], ["float64", "float32"], ["comparison_single"], 1.)
     rows = {p["label"]: p for p in load_points([tmp_path])}
     assert rows["float64"]["status"] == "unsupported" and "no float64 units" in rows["float64"]["reason"]
@@ -234,25 +235,6 @@ def test_every_comparison_case_runs_on_every_device():
             assert not case.precision.names_float64
             assert case.precision.validate_execution(stages=("simulation", "pricing"), trades=campaign.trades,
                                                      device=tpu) is tpu
-
-
-def test_the_american_book_is_the_generators_and_prices_as_ore():
-    """The kept book is a run request as the generator writes it; a few of its trades, the workload's
-    market, shocks and settings as they are, equal ORE's historical P&L."""
-    from benchmarks.api_comparison import request_body
-    from benchmarks.api_worker import ore_result
-    from engine.api.requests import RunRequestSchema
-    from engine.run import run
-
-    campaign = COMPARISON_CAMPAIGNS["american_swaptions"]()
-    assert len(campaign.trades) == 100 and {t.product for t in campaign.trades} == {"american_swaption"}
-    assert list(campaign.market.currency("USD").index_curves) == ["USD-SIMINDEX-12M"]
-    few = dataclasses.replace(campaign, trades=tuple(sorted(campaign.trades, key=lambda t: t.maturity_date))[::40])
-    schema = RunRequestSchema.model_validate(request_body(few, 128, 1, "float64", "inline"))
-    ours, theirs = run(schema.check()).market_risk, ore_result(schema).market_risk
-    notional = np.asarray([t.notional for t in few.trades])
-    np.testing.assert_allclose(np.asarray(ours.pnl) / notional, theirs.pnl / notional, rtol=0, atol=1e-7)
-    assert ours.risk["VaR_99"] == pytest.approx(theirs.risk["VaR_99"], rel=1e-5)
 
 
 def test_workloads_reuse_campaign_definitions_and_capture_all_inputs():
@@ -297,7 +279,7 @@ def test_independent_reference_is_used_and_convergence_retained(tmp_path):
 @pytest.mark.parametrize("args", [
     ["--reference-seeds", "1", "101", "102"], ["--reference-seeds", "101", "102"],
     ["--reference-paths", "256"], ["--reference-seeds", "101", "102", "103", "--reference-paths", "129"],
-    ["--seeds", "1", "2", str(2 ** 32)], ["--batch-size", "0"], ["--ore-threads", "0"], ["--transport", "direct", "--backends", "ore", "cpu"]])
+    ["--seeds", "1", "2", str(2 ** 32)], ["--batch-size", "0"], ["--cpu-devices", "0"], ["--backends", "ore", "cpu"]])
 def test_an_invalid_reference_batch_or_backend_is_refused_before_work(tmp_path, args):
     with pytest.raises(SystemExit) as exc:
         main(["--out", str(tmp_path), *args])
@@ -323,7 +305,7 @@ def test_metadata_does_not_scan_reference_submodule_contents(monkeypatch):
 def test_worker_selects_device_and_checks_observed_placement(tmp_path, monkeypatch):
     import jax
     import os
-    from benchmarks.comparison import worker
+    from tests.support.device_timing import worker
 
     devices = jax.devices
     monkeypatch.setattr(jax, "devices", lambda backend=None: devices(backend or "cpu"))
@@ -346,7 +328,7 @@ def test_worker_selects_device_and_checks_observed_placement(tmp_path, monkeypat
 @pytest.mark.parametrize("campaign", ["comparison_single", "comparison_portfolio"])
 def test_real_comparison_worker_outputs_and_compilation_reuse(tmp_path, campaign):
     """Exercise the actual CLI, process isolation, snapshot comparison and host outputs."""
-    assert main(["--out", str(tmp_path), "--transport", "direct", "--paths", "128", "--backends", "cpu",
+    assert main(["--out", str(tmp_path), "--paths", "128", "--backends", "cpu",
                  "--formats", "float64", "float32", "--workloads", campaign]) == 0
     data = json.loads((tmp_path / "comparison.json").read_text())
     assert len(data["points"]) == 2

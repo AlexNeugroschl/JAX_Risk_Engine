@@ -1,418 +1,493 @@
-"""Collect and join the bounded precision comparison (F-07).
+"""The benchmark: the engine against ORE and against itself, through the API as the system runs.
 
-Run from the checkout: python -m benchmarks.comparison --help.
-By default, time jobs through the production HTTP API, including an ORE CPU baseline.
-Use --transport direct for the original in-process precision/equal-accuracy study.
+    python -m benchmarks.comparison --help
+
+Each workload, count and seed is one comparison call (`POST /comparisons`, decision A-31): the
+workload's run request once, a variant per backend and format named (`--variants cpu:float64
+gpu:bfloat16 ...`) and ORE (`--ore`), each an ordinary run on a host of its backend, compared
+against the oracles (ORE, and the engine's float64 on a CPU) by the API itself. The benchmark
+writes each comparison's document, `comparison.json` and `report.md` across the seeds: each
+variant's first and warm run times as its host measured them, its speedups, its accuracy against
+each oracle, and for market risk decision A-11's Basel reading over three or more seeds.
+
+The API is `--api URL`, or one this command starts on the job queue `--queue` (by default in
+`--out`), its worker split into `--cpu-devices` CPU devices; runs for another backend go to the hosts
+`JAX_RISK_BACKENDS` names. ORE's baseline takes hours at the timed counts, so it is run once and kept:
+`--ore-from DIR` names an earlier collection on the same queue, and each of its ORE runs is the oracle
+of the matching workload, count and seed, until it is stale (the API refuses it then).
 """
 import argparse
+import contextlib
 import dataclasses
-import json
+import math
 import os
 from pathlib import Path
+import signal
+import socket
 import statistics
+import subprocess
 import sys
-import zipfile
+import time
 
-from demos.benchmark_reporting import atomic_json, default_out, launch_worker, named_errors, read_json
+from demos.benchmark_reporting import atomic_json, default_out, read_json
+from engine.precision import COMPARISON_FORMATS
 
-#: float64 is the engine's reference run; every other row is float32 throughout but for pricing's
-#: matrix products, in the named format (`tests.support.precision_campaigns.comparison_cases`).
-FORMATS = ("float64", "float32", "bfloat16_3x", "bfloat16", "float16", "float8_e4m3fn", "float8_e5m2")
-BACKENDS = {"cpu": "cpu", "gpu": "cuda,cpu", "tpu": "tpu,cpu"}
-#: The ORE baseline, a row of the API comparison like any device's.
-ORE = "ore"
+#: float64 is the engine's reference run; every other format is float32 throughout but for
+#: pricing's matrix products, in the named format (`engine.precision.format_precision`).
+FORMATS = COMPARISON_FORMATS
+BACKENDS = ("cpu", "gpu", "tpu")
 SMOKE_WORKLOADS = ("comparison_single", "comparison_portfolio")
 WORKLOADS = (*SMOKE_WORKLOADS, "american_swaptions", "american_exposure")
 #: Scenarios revalued in one call, more than a run's default of 256: each call has a fixed launch
 #: cost on an accelerator. The grid engine takes fewer where its memory budget holds fewer.
 BATCH_SIZE = 4096
-#: The devices a CPU point's engine splits its CPU into (`engine.api.worker.cpu_devices_environment`):
-#: XLA runs one program on a few cores. 8 on a 24-thread CPU took a recalibrated American's 128
-#: scenarios from 6.8 s to 3.4 s, 16 to 3.2 s (2026-12-17); a power of two divides the counts.
+#: The devices the local API's worker splits its CPU into (`jax-risk-worker --cpu-devices`): XLA runs
+#: one program on a few cores. 8 on a 24-thread CPU took a recalibrated American's 128 scenarios from
+#: 6.8 s to 3.4 s (2026-12-17); a power of two divides the counts.
 CPU_DEVICES = min(8, 2 ** ((os.cpu_count() or 1).bit_length() - 1))
+#: The variant names of ORE and of the engine's float64 on a CPU, the two oracles.
+ORE, CPU_FLOAT64 = "ore", "cpu:float64"
 
 
-def unsupported(backend, name):
-    """Why `backend` cannot run format `name`, or None: such a point is reported, not launched."""
-    if backend == "tpu" and name == "float64":
+def unsupported(variant):
+    """Why a variant cannot run, or None: such a variant is reported, not submitted."""
+    if variant == "tpu:float64":
         return "a TPU has no float64 units and the engine refuses its emulation; its runs are read against float64 on a CPU"
     return None
 
 
-def worker(arguments, destination):
-    """One fresh process per point; select a backend before JAX is imported."""
-    os.environ["JAX_PLATFORMS"] = BACKENDS[arguments["backend"]]
-    os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "false"
-    if arguments["backend"] == "cpu":
-        from engine.api.worker import cpu_devices_environment
-        os.environ.update(cpu_devices_environment(arguments["cpu_devices"], os.environ))
-    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-    route = arguments.get("gemm", "auto")
-    if arguments["backend"] == "gpu" and route != "auto":
-        from engine.api.worker import gemm_environment
-        os.environ.update(gemm_environment(route, os.environ))
-    from engine.api.worker import deterministic_kernels_environment
-    os.environ.update(deterministic_kernels_environment(os.environ))
-    import jax
+# --- the requests -------------------------------------------------------------------------------
 
+def wire(value):
+    """Dataclass inputs as API JSON, without deepcopying ORE's SWIG objects."""
+    import numpy as np
+    import ORE as ore
+
+    if isinstance(value, ore.Date):
+        return value.ISO()
+    if isinstance(value, ore.Period):
+        return str(value)
+    if dataclasses.is_dataclass(value):
+        return {f.name: wire(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        return {wire(k): wire(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [wire(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def request_body(campaign, paths, seed, batch_size=BATCH_SIZE):
+    """The workload's run request at `paths` scenarios or paths from `seed`, at the default precision
+    (each variant sets its own): a market-risk workload's (`market_risk_body`) or an exposure
+    workload's (`exposure_body`)."""
+    from engine.api.requests import RunRequestSchema
+
+    trades = []
+    for trade in campaign.trades:
+        body = wire(trade)
+        body.pop("evaluation_date")
+        body["trade_type"] = trade.product
+        trades.append(body)
+    body = {"market": wire(campaign.market), "portfolio": trades,
+            **(market_risk_body(campaign, paths, seed, batch_size) if campaign.kind == "market_risk"
+               else exposure_body(campaign, paths, seed))}
+    body["config"]["pricing"] = wire(campaign.pricing)
+    schema = RunRequestSchema.model_validate(body)
+    schema.check()
+    return schema.model_dump(mode="json", exclude={"idempotency_key"})
+
+
+def exposure_body(campaign, paths, seed):
+    """The exposure analytic of the campaign's simulation at `paths` paths from `seed`: its models,
+    dates and PFE quantile, and no cube (the profiles are what is compared; ORE writes no cube
+    either unless asked, which slows its run)."""
+    simulation = campaign.scenarios(paths, seed)
+    models = {currency: {"model": "LGM", **wire(model)} for currency, model in simulation.ir.items()}
+    return {"analytics": ["exposure"], "outputs": {"npv_cube": "none"},
+            "config": {"models": {"ir": models, "bootstrap_tolerance": simulation.bootstrap_tolerance},
+                       "simulation": {"dates": [d.ISO() for d in simulation.dates], "samples": simulation.samples,
+                                      "seed": simulation.seed, "curve_tenors": list(simulation.curve_tenors),
+                                      "swaption_vol_decay": simulation.swaption_vol_decay},
+                       "exposure": {"pfe_quantiles": list(campaign.pfe_quantiles)}}}
+
+
+def market_risk_body(campaign, paths, seed, batch_size):
+    """The campaign's Monte Carlo shocks as a history whose overlapping moves are them, so every
+    engine revalues the same scenarios (synthetic research inputs, not observed history)."""
+    import numpy as np
+
+    factors = campaign.scenarios(paths, seed)
+    shifts = np.asarray(factors.shifts)
+    horizon = campaign.horizon_days
+    levels = np.empty((paths + horizon, shifts.shape[1]))
+    levels[:horizon] = factors.factors.base_rates()
+    for i, shift in enumerate(shifts):
+        levels[i + horizon] = levels[i] + shift
+    return {"analytics": ["market_risk"], "outputs": {"pnl": "artifact"},
+            "config": {"market_risk": {"quantiles": list(campaign.quantiles), "batch_size": batch_size,
+                                       "scenarios": {"source": "historical", "history": levels.tolist(),
+                                                     "factors": factors.factors.labels(), "horizon_days": horizon}}}}
+
+
+def variants(names, ore):
+    """The comparison's variants: `backend:format` each (`engine.precision.format_precision`, float64
+    the request's default), and ORE's."""
+    from engine.api.requests import PrecisionSchema
+    from engine.precision import format_precision
+
+    out = {}
+    for name in names:
+        backend, fmt = name.split(":")
+        out[name] = {"backend": backend} if fmt == "float64" else {
+            "backend": backend, "precision": PrecisionSchema.from_dataclass(format_precision(fmt)).model_dump(mode="json")}
+    if ore:
+        out[ORE] = {"engine": "ore"}
+    return out
+
+
+def oracles(names, ore, earlier):
+    """ORE (a variant, or an earlier run of it) and the engine's float64 on a CPU, those present."""
+    out = [ORE] if ore else ([{"name": ORE, "run_id": earlier}] if earlier else [])
+    return out + ([CPU_FLOAT64] if CPU_FLOAT64 in names else [])
+
+
+# --- the API ------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def local_api(directory, queue, cpu_devices, timeout):
+    """An API on a loopback port over the job queue `queue`, its logs in `directory` and its worker's
+    CPU split into `cpu_devices` devices; yields its URL. The process tree is stopped on exit."""
+    from engine.api.worker import cpu_devices_environment
+
+    env = dict(os.environ, JAX_RISK_JOB_QUEUE=str(queue), JAX_RISK_WORKER_LOCK=str(Path(queue).with_suffix(".lock")),
+               JAX_RISK_RETENTION_DAYS="off")
+    env.update(cpu_devices_environment(cpu_devices, env))
+    for name in ("JAX_RISK_PROFILE_DIR", "JAX_RISK_PROFILE_PHASE", "JAX_DEFAULT_DEVICE"):
+        env.pop(name, None)  # profiling would change what is timed
+    address = directory / "address.json"
+    address.unlink(missing_ok=True)
+    with _service([sys.executable, "-m", "benchmarks.comparison", "--serve", str(directory)], env,
+                  directory / "server.log") as process:
+        deadline = time.monotonic() + timeout
+        while not address.exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"the API did not start; see {directory / 'server.log'}")
+            time.sleep(0.1)
+        yield read_json(address)["url"]
+
+
+def serve(directory):
+    """The local API's process: a private loopback port, bound before uvicorn starts (no race)."""
+    import uvicorn
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    atomic_json(Path(directory) / "address.json", {"url": f"http://127.0.0.1:{sock.getsockname()[1]}"})
     try:
-        devices = jax.devices()
-    except RuntimeError as exc:
-        atomic_json(destination / "result.json", {"status": "unmeasured", "reason": str(exc), **arguments})
-        return 0
-    expected = arguments["backend"]
-    if devices[0].platform != expected:
-        raise RuntimeError(f"requested {expected}, got {devices[0].platform}")
-    required = arguments.get("expected_gpu")
-    if expected == "gpu" and required and any(required.lower() not in d.device_kind.lower() for d in devices):
-        raise ValueError(f"expected GPU {required}, got {[d.device_kind for d in devices]}")
-    if jax.config.jax_disable_jit:
-        raise ValueError("comparison requires JIT execution; JAX_DISABLE_JIT is set")
-    from tests.support.precision_timing import _child
-    # An inherited JAX_DEFAULT_DEVICE must not turn a requested GPU point into CPU work.
-    with jax.default_device(devices[0]):
-        timing = _child(arguments["campaign"], arguments["label"], arguments["paths"], arguments["seeds"], None,
-                        snapshot_directory=str(destination), cpu_inputs=True, batch_size=arguments.get("batch_size"))
-    reason = "warm compilation" if timing["warm_compiles"] else None
-    observed = timing["metadata"]["execution_devices"]
-    if not observed or any(not d.startswith(expected + ":") for d in observed):
-        reason = f"outputs on unexpected devices: {observed}"
-    status = "invalid" if reason else "ok"
-    atomic_json(destination / "result.json", {**arguments, "status": status, "timing": timing,
-                                            "reason": reason})
-    return 0
+        uvicorn.Server(uvicorn.Config("engine.api.app:app", log_level="warning")).run(sockets=[sock])
+    finally:
+        sock.close()
 
 
-def collect(directory, paths, seeds, backends, formats, workloads, timeout, rtol=1e-4, atol=1e-8,
-            reference_seeds=None, reference_paths=None, gemm="auto", expected_gpu=None, batch_size=BATCH_SIZE,
-            cpu_devices=CPU_DEVICES):
-    """Persist the full expected matrix before starting; never reuse stale worker results."""
-    directory = directory.resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    if any(directory.iterdir()):
-        raise ValueError(f"output directory must be empty: {directory}")
-    requests = []
-    for campaign in workloads:
-        for backend in backends:
-            for name in formats:
-                for count in paths:
-                    requests.append({"campaign": campaign, "backend": backend, "label": name, "paths": count,
-                                     "seeds": seeds, "directory": f"{campaign}/{backend}/{name}/{count}"})
-        if reference_seeds:
-            for count in reference_paths or [max(paths)]:
-                requests.append({"campaign": campaign, "backend": "cpu", "label": "float64:reference",
-                                 "paths": count, "seeds": reference_seeds,
-                                 "directory": f"{campaign}/cpu/independent-reference/{count}"})
-    for point in requests:
-        point.update(gemm=gemm, expected_gpu=expected_gpu, batch_size=batch_size, cpu_devices=cpu_devices)
-    atomic_json(directory / "manifest.json", {"schema_version": 1, "requests": requests})
-    for point in requests:
-        destination = directory / point["directory"]
-        reason = unsupported(point["backend"], point["label"])
-        if reason:
-            atomic_json(destination / "result.json", {**point, "status": "unsupported", "reason": reason})
-            continue
-        print(f"Measuring {point['directory']}", flush=True)
-        command = [sys.executable, "-m", "benchmarks.comparison", "--worker", json.dumps(point),
-                   "--out", str(destination)]
-        code = launch_worker(command, destination, timeout)
-        if code or not (destination / "result.json").exists():
-            atomic_json(destination / "result.json", {**point, "status": "failed",
-                        "reason": f"worker exit {code}; see worker.log (124 means timeout)"})
-        # Keep a reviewable partial report if a later process is interrupted or runs out of memory.
-        write_report(directory, load_points([directory]), rtol, atol)
-    return requests
+@contextlib.contextmanager
+def _service(command, env, log_path):
+    """Own a process and its descendants (a Windows virtual environment's launcher included)."""
+    from demos.worker_process import WindowsJob
+
+    job = WindowsJob() if os.name == "nt" else None
+    with log_path.open("w", encoding="utf-8") as log:
+        process = None
+        try:
+            process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                       stderr=subprocess.STDOUT,
+                                       creationflags=0x00000004 | subprocess.CREATE_NO_WINDOW if job else 0,
+                                       start_new_session=job is None)
+            if job:
+                job.attach(process)
+                job.resume(process)
+            yield process
+        finally:
+            if job:
+                job.close()
+            elif process is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+            if process is not None:
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
-def load_points(directories):
-    """Read only manifest-listed results, retain missing rows and reject ambiguous joins."""
-    points, keys = [], set()
-    for directory in directories:
-        directory = Path(directory).resolve()
-        manifest = read_json(directory / "manifest.json")
-        if manifest.get("schema_version") != 1:
-            raise ValueError("unsupported comparison manifest")
-        for request in manifest["requests"]:
-            key = tuple(request[k] for k in ("campaign", "backend", "label", "paths"))
-            if key in keys:
-                raise ValueError(f"duplicate comparison point: {key}")
-            keys.add(key)
-            path = (directory / request["directory"]).resolve()
-            if not path.is_relative_to(directory):
-                raise ValueError("point directory escapes collection")
-            point = read_json(path / "result.json") if (path / "result.json").exists() else {
-                **request, "status": "failed", "reason": "missing result"}
-            if any(point.get(k) != request[k] for k in ("campaign", "backend", "label", "paths", "seeds")):
-                raise ValueError(f"result does not match manifest: {path}")
-            point["root"] = str(path)
-            points.append(point)
+def compare(client, body, timeout):
+    """One comparison through the API: submitted, waited for; its status document."""
+    response = client.post("/comparisons", json=body)
+    if response.status_code != 202:
+        raise RuntimeError(f"the API refused the comparison: {response.status_code} {response.text}")
+    comparison_id = response.json()["comparison_id"]
+    deadline = time.monotonic() + timeout
+    while True:
+        status = client.get(f"/comparisons/{comparison_id}", params={"wait": 30}).json()
+        if status["status"] == "done":
+            return status
+        if time.monotonic() > deadline:
+            client.post(f"/comparisons/{comparison_id}/cancel")
+            raise TimeoutError(f"comparison {comparison_id} did not finish in {timeout} s; cancelled")
+
+
+def risk_values(client, status):
+    """Each variant's VaR and ES (its first run's), for decision A-11's reading over seeds."""
+    out = {}
+    for run in status["runs"]:
+        if run["repeat"] == 0 and run["status"] == "done":
+            result = client.get(f"/runs/{run['local_id']}").json()["result"]
+            if result.get("market_risk"):
+                out[run["variant"]] = {k: v for k, v in result["market_risk"]["risk"].items()
+                                       if k.startswith(("VaR_", "ES_")) and k.count("_") == 1}
+    return out
+
+
+# --- collection ---------------------------------------------------------------------------------
+
+def collect(args, url):
+    import httpx
+    from tests.support.precision_campaigns import COMPARISON_CAMPAIGNS
+
+    earlier = _earlier_ore(args.ore_from)
+    points = []
+    with httpx.Client(base_url=url, timeout=60.0, trust_env=False) as client:
+        for workload in args.workloads:
+            campaign = COMPARISON_CAMPAIGNS[workload]()
+            for count in sorted(args.paths):
+                for seed in args.seeds:
+                    point = {"workload": workload, "kind": campaign.kind, "paths": count, "seed": seed}
+                    names = [v for v in args.variants if not unsupported(v)]
+                    point["unsupported"] = {v: unsupported(v) for v in args.variants if unsupported(v)}
+                    ore_run = earlier.get((workload, count, seed))
+                    if args.ore_from and ore_run is None:
+                        raise ValueError(f"{args.ore_from} has no ORE run of {workload} at {count} seed {seed}")
+                    body = {"request": request_body(campaign, count, seed, args.batch_size),
+                            "variants": variants(names, args.ore),
+                            "oracles": oracles(names, args.ore, ore_run), "repeats": args.repeats, "keep": True,
+                            "tolerance": {"rtol": args.rtol, "atol": args.atol}}
+                    print(f"Comparing {workload} at {count}, seed {seed}: {', '.join(body['variants'])}", flush=True)
+                    try:
+                        status = compare(client, body, args.timeout)
+                        point.update(status=status, risk=risk_values(client, status))
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        point["error"] = str(exc)
+                    atomic_json(args.out / workload / str(count) / f"seed-{seed}.json", point)
+                    points.append(point)
+                    write_report(args.out, points, args)
     return points
 
 
-def compatible(reference, candidate, *, independent=False):
-    """Precision/device may differ; workload, implementation, inputs and outputs may not."""
-    a, b = reference["timing"], candidate["timing"]
-    if independent and set(a["seeds"]) & set(b["seeds"]):
-        raise ValueError("independent reference shares seed identities")
-    if not independent and a["seeds"] != b["seeds"]:
-        raise ValueError("seed identities differ")
-    for name in ("workload", "input_generation"):
-        if a["metadata"][name] != b["metadata"][name]:
-            raise ValueError(f"{name} differs")
-    for name in ("engine", "tool_digest", "jax"):
-        if a["metadata"]["environment"][name] != b["metadata"]["environment"][name]:
-            raise ValueError(f"implementation differs: {name}")
-    if a["metadata"]["environment"]["versions"] != b["metadata"]["environment"]["versions"]:
-        raise ValueError("library versions differ")
-    for point in (reference, candidate):
-        timing = point["timing"]
-        if timing["seeds"] != point["seeds"] or set(timing["snapshots"]) != {str(s) for s in point["seeds"]}:
-            raise ValueError("snapshot seed identities differ from request")
-        if timing["warm_compiles"] or not timing["warm_seconds"]:
-            raise ValueError("warm timing unavailable or compiled")
-        observed = timing["metadata"]["execution_devices"]
-        if not observed or any(not d.startswith(point["backend"] + ":") for d in observed):
-            raise ValueError("execution devices differ from requested backend")
+def _earlier_ore(directory):
+    """`(workload, count, seed) -> ORE's run id` of an earlier collection, or nothing."""
+    if directory is None:
+        return {}
+    out = {}
+    for point in read_json(Path(directory) / "comparison.json")["points"]:
+        ore = ((point.get("status") or {}).get("result") or {}).get("variants", {}).get(ORE)
+        done = [run for run in (ore or {}).get("runs", []) if run["repeat"] == 0 and run["status"] == "done"]
+        if ore and (ore.get("earlier_run") or done):
+            out[(point["workload"], point["paths"], point["seed"])] = ore.get("earlier_run") or done[0]["local_id"]
+    return out
 
 
-def snapshot_path(point, filename):
-    root = Path(point["root"])
-    path = (root / filename).resolve()
-    if not path.is_relative_to(root.resolve()):
-        raise ValueError("snapshot escapes point directory")
-    return path
+# --- the report ---------------------------------------------------------------------------------
+
+def summarize(points, statistical):
+    """Rows of the report: per workload, count and variant, across the seeds."""
+    rows = []
+    for key in dict.fromkeys((p["workload"], p["paths"]) for p in points):
+        group = [p for p in points if (p["workload"], p["paths"]) == key]
+        documents = [p["status"]["result"] for p in group if p.get("status")]
+        names = list(dict.fromkeys(n for d in documents for n in d["variants"]))
+        for name in names:
+            entries = [d["variants"][name] for d in documents if name in d["variants"]]
+            timing = [e["timing"] for e in entries]
+            row = {"workload": key[0], "paths": key[1], "variant": name, "seeds": len(entries),
+                   "engine": entries[0].get("engine_identity", {}).get("name") or entries[0].get("engine"),
+                   "devices": entries[0].get("devices"), "products": entries[0].get("products"),
+                   "first_seconds": _median(t["first_seconds"] for t in timing),
+                   "warm_seconds": _median(t["warm_median_seconds"] for t in timing),
+                   "earlier_run": any(e.get("earlier_run") for e in entries)}
+            for oracle in (ORE, CPU_FLOAT64):
+                pairs = [a for d in documents for a in d["accuracy"] if a["candidate"] == name and a["oracle"] == oracle]
+                speed = [s["speedup"] for d in documents for s in d["speedups"]
+                         if s["candidate"] == name and s["oracle"] == oracle]
+                row[oracle] = None if not pairs else {
+                    "passes": all(a["passes"] for a in pairs) if all(a["passes"] is not None for a in pairs) else None,
+                    "worst_relative_error": _largest(a["worst_relative_error"] for a in pairs),
+                    "worst_sigmas": _largest(a["worst_sigmas"] for a in pairs),
+                    "attribution_green": all(a["attribution"]["green"] for a in pairs) if all(
+                        a["attribution"] for a in pairs) else None,
+                    "speedup": _median(speed)}
+            row["basel"] = basel(group, name, statistical)
+            rows.append(row)
+    return rows
 
 
-def build_report(points, rtol=1e-4, atol=1e-8):
-    """One evidence object: timings, named errors, uncertainty and equal-accuracy costs."""
+def basel(group, name, statistical):
+    """Decision A-11's statistical rule over the seeds, against ORE: the root mean square VaR or ES
+    error as a share of the figure's spread over ORE's seeds (at most `statistical` passes); None
+    below three seeds or without market risk."""
     import numpy as np
-    from tests.support.precision_harness import FIXED
-    from tests.support.precision_timing import CaseTiming, equal_accuracy, figure_errors
 
-    references = {(p["campaign"], p["paths"]): p for p in points
-                  if p["backend"] == "cpu" and p["label"] == "float64" and p["status"] == "ok"}
-    comparisons = []
-    for point in points:
-        row = {k: point[k] for k in ("campaign", "backend", "label", "paths", "status")}
-        row["reason"] = point.get("reason")
-        ref = references.get((point["campaign"], point["paths"]))
-        if point["status"] == "ok" and point["label"] == "float64:reference":
-            row["accuracy"] = "independent reference"
-        elif point["status"] == "ok" and ref is not None:
-            try:
-                compatible(ref, point)
-                row["seeds"] = {seed: named_errors(snapshot_path(ref, ref["timing"]["snapshots"][seed]),
-                                                    snapshot_path(point, filename), rtol, atol)
-                                for seed, filename in point["timing"]["snapshots"].items()}
-                if not row["seeds"]:
-                    raise ValueError("no snapshots")
-                row["accuracy"] = "PASS" if all(r["status"] == "PASS" for outputs in row["seeds"].values()
-                                                               for r in outputs.values()) else "FAIL"
-            except (ValueError, KeyError, OSError, zipfile.BadZipFile, EOFError) as exc:
-                row.update(accuracy="unmeasured", reason=str(exc))
-        elif point["status"] == "ok":
-            row.update(accuracy="unmeasured", reason="CPU FP64 reference unavailable")
-        comparisons.append(row)
-
-    accuracy, uncertainty, errors, reference_checks = [], [], [], []
-    for campaign in sorted({p["campaign"] for p in points}):
-        valid = [p for p, r in zip(points, comparisons) if p["campaign"] == campaign and "seeds" in r]
-        if not valid:
-            continue
-        timings = []
-        for p in valid:
-            t = {**p["timing"], "case": "float64" if p["backend"] == "cpu" and p["label"] == "float64"
-                 else f"{p['backend']}/{p['label']}"}
-            timings.append(CaseTiming(**t))
-        reference = [t for t in timings if t.case == "float64"]
-        independent = [p for p in points if p["campaign"] == campaign and p["label"] == "float64:reference"]
-        independent_timings = []
-        if independent:
-            try:
-                for p in independent:
-                    if p["status"] != "ok":
-                        raise ValueError("independent reference unavailable")
-                    for candidate in valid:
-                        compatible(p, candidate, independent=True)
-                    independent_timings.append(CaseTiming(**p["timing"]))
-            except (ValueError, KeyError) as exc:
-                reference_checks.append({"campaign": campaign, "status": "invalid", "reason": str(exc)})
-                continue
-        reference_runs = independent_timings or reference
-        largest = max(reference_runs, key=lambda t: t.paths)
-        for name, values in largest.figures.items():
-            values = np.asarray(values)
-            uncertainty.append({"campaign": campaign, "figure": name, "paths": largest.paths,
-                                "mean": values.mean(axis=0).tolist(),
-                                "empirical_standard_error": (values.std(axis=0, ddof=1) / np.sqrt(len(values))).tolist(),
-                                "seeds": list(largest.seeds), "confidence_interval": "unavailable",
-                                "independent": bool(independent_timings)})
-        for t in sorted(reference_runs, key=lambda t: t.paths):
-            reference_checks.append({"campaign": campaign, "status": "measured", "paths": t.paths,
-                                     "seeds": list(t.seeds), "independent": bool(independent_timings),
-                                     "mean_changes_to_largest": {
-                                         name: (np.mean(t.figures[name], axis=0) - np.mean(values, axis=0)).tolist()
-                                         for name, values in largest.figures.items()}})
-        accuracy.extend({"campaign": campaign, **dataclasses.asdict(r), "speedup": r.speedup}
-                        for r in equal_accuracy(timings, FIXED, references=independent_timings or None))
-        errors.extend({"campaign": campaign, "case": case, "paths": paths, "figure": figure, "relative_rms": error}
-                      for (case, paths, figure), error in figure_errors(timings, FIXED, references=independent_timings or None).items())
-    return {"schema_version": 1, "tolerances": {"rtol": rtol, "atol": atol}, "points": points,
-            "comparisons": comparisons, "equal_accuracy": accuracy, "reference_uncertainty": uncertainty,
-            "sampling_errors": errors, "reference_convergence": reference_checks}
+    pairs = [(p["risk"][ORE], p["risk"][name]) for p in group if ORE in p.get("risk", {}) and name in p.get("risk", {})]
+    if len(pairs) < 3 or name == ORE:
+        return None
+    shares = []
+    for figure in pairs[0][0]:
+        ore = np.asarray([a[figure] for a, _ in pairs], dtype=float)
+        mine = np.asarray([b[figure] for _, b in pairs], dtype=float)
+        error, spread = float(np.sqrt(np.mean((mine - ore) ** 2))), float(np.std(ore, ddof=1))
+        shares.append(0.0 if error == 0.0 else error / spread if spread else math.inf)
+    share = max(shares)
+    return {"error_share": share, "passes": share <= statistical}
 
 
-def write_report(directory, points, rtol=1e-4, atol=1e-8):
-    data = build_report(points, rtol, atol)
-    atomic_json(directory / "comparison.json", data)
-    temporary = directory / "report.md.tmp"
-    temporary.write_text(markdown(data), encoding="utf-8")
-    temporary.replace(directory / "report.md")
-    return data
+def _median(values):
+    values = [v for v in values if v is not None]
+    return statistics.median(values) if values else None
 
 
-def markdown(data):
-    lines = ["# Precision comparison", "",
-             "Local measurements only. Native/emulated labels describe dispatch, not verified hardware use.",
-             "Scenario PV = arithmetic-consistent base anchor + stored P&L. Every row but float64 is float32 throughout, "
-             "pricing's matrix products in the named format.",
-             "Times include CPU scenario generation, host preparation, calibration, transfers, reductions and required host outputs.",
-             "Cold excludes process startup/imports; compile is backend compilation within cold, not an additive cost.",
-             "Snapshot compression and report IO are outside the clock. Peak is allocator high-water per device across all seeds; host RSS unavailable.",
-             "Warm compilation invalidates timing. Missing hardware, failures and accuracy misses are retained.", "",
-             "| Workload / backend / format / paths | Status / accuracy | Cold s | Compile s | Warm median s | Warm compiles | Peak bytes | Dispatch |",
-             "|---|---|---:|---:|---:|---:|---:|---|"]
-    notes = []
-    for p, r in zip(data["points"], data["comparisons"]):
-        label = f"{p['campaign']} / {p['backend']} / {p['label']} / {p['paths']}"
-        t = p.get("timing")
-        if t:
-            lines.append(f"| {label} | {p['status']} / {r.get('accuracy', 'unmeasured')} | {t['cold_seconds']:.4f} | "
-                         f"{t['compile_seconds']:.4f} | {statistics.median(t['warm_seconds']):.4f} | "
-                         f"{t['warm_compiles']} | {t['device_peak_bytes'] if t['device_peak_bytes'] is not None else 'unavailable'} | {t['products']} |")
-        else:
-            lines.append(f"| {label} | {p['status']} | — | — | — | — | — | — |")
-        if r.get("reason") and t:
-            notes.append(f"- {label}: {r['reason']}")
-        elif p.get("reason"):
-            notes.append(f"- {label}: {' '.join(p['reason'].splitlines())}")
-    if notes:
-        lines += ["", "## Unavailable or invalid measurements", "", *notes]
-    lines += ["", "## Matched-scenario errors", "", "Absolute errors are retained for zero/near-zero figures; tolerance = atol + rtol × reference maximum.",
-              "These are engineering tolerances, not A-11 acceptance or ORE parity certification.", "",
-              "| Workload / backend / format / paths / output | Check | Max absolute error over seeds | Max relative error |",
-              "|---|---|---:|---:|"]
-    for row in data["comparisons"]:
-        seeds = row.get("seeds", {})
-        for name in sorted({k for outputs in seeds.values() for k in outputs}):
-            values = [outputs[name] for outputs in seeds.values()]
-            finite = [v for v in values if "max_absolute_error" in v]
-            absolute = max((v["max_absolute_error"] for v in finite), default=None)
-            relative = max((v["relative_error"] for v in finite if v["relative_error"] is not None), default=None)
-            check = "PASS" if all(v["status"] == "PASS" for v in values) else "FAIL"
-            lines.append(f"| {row['campaign']} / {row['backend']} / {row['label']} / {row['paths']} / {name} | "
-                         f"{check} | {absolute} | {relative if relative is not None else 'undefined (zero scale)'} |")
-    lines += ["", "## Equal accuracy", "",
-              "Empirical RMS error against CPU FP64's multi-seed mean at the largest count; this finite reference is not truth.",
-              "Its mean and empirical SE per figure are in comparison.json; nominal confidence bounds are unavailable.",
-              "Reference seed independence and convergence are recorded per campaign in comparison.json. Without separate reference seeds errors are dependent.",
-              "Finite-reference uncertainty remains empirical; convergence diagnostics are not confidence bounds. Interpolation never extrapolates.",
-              "With independent references, a target is resolved where the reference's empirical SE is <=10% of it; the others are "
-              "shown too, marked no.",
-              "Fixed entries are excluded by the existing timing estimator; matched errors above still check them.", "",
-              "| Workload / case / figure | CPU FP64 paths | Candidate paths | Whole-job speedup | Reference resolves it |",
-              "|---|---:|---:|---:|---|"]
-    for r in data["equal_accuracy"]:
-        lines.append(f"| {r['campaign']} / {r['case']} / {r['figure']} | {r['float64_paths']} | "
-                     f"{r['paths'] if r['paths'] is not None else 'not reached'} | {r['speedup']} | "
-                     f"{ {True: 'yes', False: 'no', None: 'no independent reference'}[r['reference_resolved']]} |")
-    lines += ["", "Exact settings, versions, process flags, source digests, raw per-seed timings, errors and warnings: [comparison.json](comparison.json).",
-              "Reproduce with the source checkout identified by the digests and each collection's manifest.json.", ""]
-    return "\n".join(lines)
+def _largest(values):
+    values = [v for v in values if v is not None]
+    return max(values) if values else None
+
+
+def write_report(directory, points, args):
+    """`comparison.json` (every comparison's document) and `report.md`."""
+    from tests.support.precision_evidence import Standard
+
+    rows = summarize(points, Standard.load().statistical)
+    atomic_json(directory / "comparison.json", {"schema_version": 3, "transport": "comparisons", "points": points,
+                                                "rows": rows, "arguments": _arguments(args)})
+    number = lambda v, form=".3f": "—" if v is None else f"{v:{form}}"  # noqa: E731
+
+    def accuracy(entry):
+        if entry is None:
+            return "—", "—"
+        verdict = {True: "PASS", False: "FAIL", None: "unjudged"}[entry["passes"]]
+        error = (f"{number(entry['worst_relative_error'], '.2e')}" +
+                 (f", {number(entry['worst_sigmas'], '.2f')} SE" if entry["worst_sigmas"] is not None else ""))
+        return f"{verdict} ({error})", number(entry["speedup"], ".2f")
+
+    lines = ["# Benchmark: the engine against ORE and itself, through the API", "",
+             "Each workload, count and seed is one comparison call (POST /comparisons, decision A-31): every variant an "
+             "ordinary run on a host of its backend, its time measured by that host's worker (first run with its "
+             "compilation; warm runs after). Medians over the seeds.",
+             "Accuracy: PASS or FAIL against each oracle with the worst relative error of the exact readings and, for "
+             "exposure against ORE (each engine on its own paths, X-1), the worst difference in Monte Carlo standard "
+             "errors. Basel (market risk, three seeds or more): decision A-11's VaR/ES error share of ORE's spread.",
+             "Speedup: the oracle's seconds over the variant's (warm medians where there are warm runs). Shown whatever "
+             "the accuracy beside it.", ""]
+    problems = [f"{p['workload']} {p['paths']} seed {p['seed']}: {problem}" for p in points
+                for problem in ([p["error"]] if p.get("error") else (p["status"]["result"]["problems"]
+                                                                       if p.get("status") else []))]
+    problems += [f"{p['workload']}: {v}: {reason}" for p in points for v, reason in p.get("unsupported", {}).items()]
+    if problems:
+        lines += ["## Problems", ""] + [f"- {p}" for p in dict.fromkeys(problems)] + [""]
+    warnings = {}
+    for p in points:
+        for w in ((p.get("status") or {}).get("result") or {}).get("warnings", []):
+            warnings.setdefault(w["text"], set()).update(w["variants"])
+    if warnings:
+        lines += ["## The results' warnings", ""] + [f"- {', '.join(sorted(names))}: {text}"
+                                                    for text, names in warnings.items()] + [""]
+    lines += ["## Results", "",
+              "| Workload | Count | Variant | Devices | Products | First s | Warm s | vs ORE | Speedup vs ORE | "
+              "vs CPU float64 | Speedup vs CPU float64 | Basel |",
+              "|---|---:|---|---|---|---:|---:|---|---:|---|---:|---|"]
+    for row in rows:
+        ore_accuracy, ore_speed = accuracy(row[ORE])
+        cpu_accuracy, cpu_speed = accuracy(row[CPU_FLOAT64])
+        products = ", ".join(sorted({f"{k} {v}" for k, v in (row["products"] or {}).items()})) or "—"
+        devices = ", ".join(row["devices"] or []) or "—"
+        standard = row["basel"]
+        label = "—" if standard is None else f"{standard['error_share']:.2%}: {'PASS' if standard['passes'] else 'FAIL'}"
+        name = row["variant"] + (" (earlier run)" if row["earlier_run"] else "")
+        lines.append(f"| {row['workload']} | {row['paths']} | {name} | {devices} | {products} | "
+                     f"{number(row['first_seconds'])} | {number(row['warm_seconds'])} | {ore_accuracy} | {ore_speed} | "
+                     f"{cpu_accuracy} | {cpu_speed} | {label} |")
+    lines += ["", "Every comparison's document (each figure's reading, the runs and their hosts): "
+              "[comparison.json](comparison.json).", ""]
+    (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    return rows
+
+
+def _arguments(args):
+    return {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m benchmarks.comparison", description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, help="collection directory (default: a fresh one under output/comparison/)")
-    parser.add_argument("--transport", choices=("api", "direct"), default="api",
-                        help="API end-to-end timing (default), or the original direct precision study")
-    parser.add_argument("--repeats", type=int, default=3,
-                        help="fresh repeated API jobs per seed, after the first job")
-    parser.add_argument("--output", choices=("artifact", "inline"), default="artifact",
-                        help="API P&L output; artifact downloads are included in elapsed time")
-    parser.add_argument("--merge", type=Path, nargs="+", help="join existing collections; no engine execution")
-    parser.add_argument("--paths", type=int, nargs="+", default=[128, 512])
-    parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--backends", nargs="+", choices=(ORE, *BACKENDS),
-                        help="devices, and ore for the ORE baseline of the API comparison (default: all)")
-    parser.add_argument("--formats", nargs="+", choices=FORMATS, default=list(FORMATS))
+    parser.add_argument("--api", help="the API to send the comparisons to (default: start one on this machine)")
+    parser.add_argument("--queue", type=Path, help="the started API's job queue (default: jobs.sqlite3 in --out); "
+                                                   "the same queue as an earlier collection's to reuse its runs")
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(SMOKE_WORKLOADS))
+    parser.add_argument("--paths", type=int, nargs="+", default=[128])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[1])
+    parser.add_argument("--variants", nargs="+", default=[CPU_FLOAT64, "cpu:float32"],
+                        help="backend:format each, e.g. cpu:float64 gpu:bfloat16 tpu:float8_e4m3fn")
+    parser.add_argument("--ore", action="store_true", help="run ORE as a variant (the oracle)")
+    parser.add_argument("--ore-from", type=Path, help="an earlier collection whose ORE runs are the oracles")
+    parser.add_argument("--repeats", type=int, default=1, help="warm runs of each variant after the first")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE,
-                        help="scenarios revalued in one call, fewer where an option's memory budget holds fewer "
-                             "(default %(default)s)")
+                        help="market risk's scenarios revalued in one call (default %(default)s)")
     parser.add_argument("--cpu-devices", type=int, default=CPU_DEVICES,
-                        help="devices a CPU point's engine splits its CPU into, across which it splits the paths and "
-                             "scenarios (default %(default)s; 1: one device)")
-    parser.add_argument("--ore-threads", type=int, default=os.cpu_count(),
-                        help="ORE's own threads, over which it splits the trades (default: every logical CPU, %(default)s)")
-    parser.add_argument("--reference-seeds", type=int, nargs="+", help="disjoint CPU FP64 reference seeds")
-    parser.add_argument("--reference-paths", type=int, nargs="+", help="reference convergence counts (default: largest count)")
-    parser.add_argument("--gemm", choices=("auto", "default", "cublas"), default="auto",
-                        help="auto preserves the inherited emitter for every format; explicit routes override it")
-    parser.add_argument("--expected-gpu", help="required GPU model substring, e.g. H100")
-    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(SMOKE_WORKLOADS),
-                        help="default: the two small workloads")
-    parser.add_argument("--timeout", type=float, default=3600)
+                        help="devices the local API's worker splits its CPU into (default %(default)s)")
+    parser.add_argument("--expected-gpu", help="a GPU variant must run on this GPU model, e.g. H100")
+    parser.add_argument("--timeout", type=float, default=12 * 3600, help="seconds per comparison")
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-8)
-    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--serve", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.worker:
-        return worker(json.loads(args.worker), args.out)
-    args.out = args.out or default_out("comparison")
-    import math
-    api = args.transport == "api"
-    args.backends = args.backends or ([ORE] if api else []) + list(BACKENDS)
-    if ORE in args.backends and not api:
-        parser.error("the ORE baseline belongs to the API comparison; --transport direct compares the engine with itself")
-    # The direct study measures sampling error over the seeds; the API comparison matches each seed with ORE's.
-    if (len(set(args.seeds)) != len(args.seeds) or len(args.seeds) < (1 if api else 3) or min(args.seeds) < 0
-            or len(set(args.paths)) != len(args.paths) or any(n < 128 or n & (n - 1) for n in args.paths)):
-        parser.error("use distinct non-negative seeds, at least three with --transport direct, and distinct "
-                     "power-of-two counts >= 128 (ES at 99% needs at least one tail observation)")
-    if any(not math.isfinite(v) or v < 0 for v in (args.rtol, args.atol)) or not math.isfinite(args.timeout) or args.timeout <= 0:
-        parser.error("tolerances must be finite/non-negative and timeout finite/positive")
-    for items in (args.backends, args.formats, args.workloads):
-        if len(items) != len(set(items)):
-            parser.error("duplicate matrix selections")
-    if args.reference_paths and not args.reference_seeds:
-        parser.error("--reference-paths requires --reference-seeds")
-    if args.reference_seeds is not None and (len(args.reference_seeds) < 3
-            or len(set(args.reference_seeds)) != len(args.reference_seeds)
-            or min(args.reference_seeds) < 0 or max(args.reference_seeds) >= 2 ** 32
-            or set(args.reference_seeds) & set(args.seeds)):
-        parser.error("use at least three distinct uint32 reference seeds disjoint from candidate seeds")
-    if max(args.seeds) >= 2 ** 32:
-        parser.error("seed identities must fit uint32")
-    if args.reference_paths and (len(set(args.reference_paths)) != len(args.reference_paths)
-            or any(n < 128 or n & (n - 1) for n in args.reference_paths)):
-        parser.error("reference counts must be distinct powers of two >= 128")
-    if min(args.repeats, args.batch_size, args.ore_threads, args.cpu_devices) < 1:
-        parser.error("--repeats, --batch-size, --ore-threads and --cpu-devices must be positive")
-    if args.transport == "api":
-        if args.reference_seeds or args.reference_paths:
-            parser.error("independent precision references require --transport direct; API mode compares matched ORE outputs")
-        from benchmarks.api_comparison import run
-        return run(args)
-    if not args.merge:
-        collect(args.out, sorted(args.paths), args.seeds, args.backends, args.formats, args.workloads, args.timeout,
-                args.rtol, args.atol, args.reference_seeds, args.reference_paths,
-                args.gemm, args.expected_gpu, args.batch_size, args.cpu_devices)
-    points = load_points(args.merge or [args.out])
-    data = write_report(args.out, points, args.rtol, args.atol)
-    print(f"Comparison report: {args.out / 'report.md'}", flush=True)
-    return int(any(p["status"] in ("failed", "invalid") or r.get("accuracy") == "unmeasured"
-                   for p, r in zip(points, data["comparisons"]))
-               or any(r["status"] == "invalid" for r in data["reference_convergence"]))
+    if args.serve:
+        return serve(args.serve)
+    for variant in args.variants:
+        backend, _, fmt = variant.partition(":")
+        if backend not in BACKENDS or fmt not in FORMATS:
+            parser.error(f"variant {variant!r}: backend:format, backend in {BACKENDS}, format in {FORMATS}")
+    if args.ore and args.ore_from:
+        parser.error("--ore runs ORE again; --ore-from reuses earlier runs: give one")
+    if len(set(args.variants)) != len(args.variants) or len(set(args.seeds)) != len(args.seeds):
+        parser.error("duplicate variants or seeds")
+    if any(n < 128 or n & (n - 1) for n in args.paths) or min(args.seeds) < 0:
+        parser.error("counts are powers of two >= 128 (ES at 99% needs a tail observation); seeds non-negative")
+    if min(args.repeats + 1, args.batch_size, args.cpu_devices) < 1 or not args.timeout > 0:
+        parser.error("--repeats >= 0, --batch-size, --cpu-devices and --timeout positive")
+    if not (args.ore or args.ore_from or CPU_FLOAT64 in args.variants):
+        parser.error(f"no oracle: give --ore, --ore-from or the {CPU_FLOAT64} variant")
+    args.out = (args.out or default_out("comparison")).resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    # This process builds requests and reads results; its JAX stays on the CPU, set for it alone (not
+    # through the environment, which the API and its worker inherit, so they still see accelerators).
+    from engine.api.app import keep_jax_on_the_cpu
+    keep_jax_on_the_cpu()
+    if args.api:
+        points = collect(args, args.api.rstrip("/"))
+    else:
+        with local_api(args.out, (args.queue or args.out / "jobs.sqlite3").resolve(), args.cpu_devices, 600) as url:
+            points = collect(args, url)
+    rows = write_report(args.out, points, args)
+    print(f"Benchmark report: {args.out / 'report.md'}", flush=True)
+    wrong_gpu = args.expected_gpu and any(
+        args.expected_gpu.lower() not in " ".join(r["devices"] or []).lower()
+        for r in rows if r["variant"].startswith("gpu:"))
+    # A low precision's miss is a result; a float64 run that does not match ORE is a defect, and so
+    # is a comparison that did not finish or a run that did not run.
+    failed = any(p.get("error") or any(r["status"] != "done" for r in p["status"]["runs"]) for p in points)
+    float64_miss = any(r["variant"].endswith(":float64") and r[ORE] and r[ORE]["passes"] is False for r in rows)
+    return int(bool(failed or float64_miss or wrong_gpu))
 
 
 if __name__ == "__main__":

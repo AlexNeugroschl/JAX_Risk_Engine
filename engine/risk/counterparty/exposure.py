@@ -43,7 +43,9 @@ import jax.numpy as jnp
 import numpy as np
 import ORE
 
-from engine.precision.estimate import MeanEstimate, QuantileEstimate, paired_quantile, two_level_mean
+from engine.precision.estimate import (
+    MeanEstimate, QuantileEstimate, mean_standard_error, paired_quantile, two_level_mean,
+)
 from engine.precision.storage import Stored, load
 from engine.risk.market.var_es import quantile_label
 
@@ -85,6 +87,11 @@ class ExposureProfile:
     #: ORE's Basel EPE_B / EEPE_B (the profiles at the one-year horizon); `None` without dates.
     basel_epe: Optional[float] = None
     basel_eepe: Optional[float] = None
+    #: The Monte Carlo standard errors of `epe` and `ene` (0 at t=0): the paired estimate's with a
+    #: paired sample, else the paths' (`mean_standard_error`). Not ORE's; how far two runs on
+    #: different paths may differ (`engine.api.compare`).
+    epe_standard_error: Optional[jnp.ndarray] = None
+    ene_standard_error: Optional[jnp.ndarray] = None
     #: With a paired sample, each figure's estimate over the simulated dates (t=0 excluded):
     #: `"EPE"`, `"ENE"` (two-level, `MeanEstimate`) and each `"PFE_95"` (`QuantileEstimate`).
     #: Empty without one.
@@ -145,8 +152,10 @@ def exposure_profile(
 
     estimates = {}
     if paired is None:
-        positive = jnp.mean(jnp.maximum(deflated, zero), axis=0)
-        negative = jnp.mean(jnp.maximum(-deflated, zero), axis=0)
+        positive_paths, negative_paths = jnp.maximum(deflated, zero), jnp.maximum(-deflated, zero)
+        positive, negative = jnp.mean(positive_paths, axis=0), jnp.mean(negative_paths, axis=0)
+        positive_error = mean_standard_error(positive_paths, replicates).astype(dtype)
+        negative_error = mean_standard_error(negative_paths, replicates).astype(dtype)
     else:
         paired_npv, paired_numeraire = (jnp.asarray(a) for a in paired)
         if paired_npv.shape != paired_numeraire.shape or paired_npv.shape[1:] != npv.shape[1:]:
@@ -157,9 +166,12 @@ def exposure_profile(
         estimates["EPE"] = two_level_mean(positive_of(deflated), positive_of(paired_deflated), replicates)
         estimates["ENE"] = two_level_mean(positive_of(-deflated), positive_of(-paired_deflated), replicates)
         positive, negative = (estimates[k].value.astype(dtype) for k in ("EPE", "ENE"))
+        positive_error, negative_error = (estimates[k].standard_error.astype(dtype) for k in ("EPE", "ENE"))
 
     epe = jnp.concatenate([jnp.maximum(npv0, zero)[None], positive])
     ene = jnp.concatenate([jnp.maximum(-npv0, zero)[None], negative])
+    epe_error = jnp.concatenate([zero[None], positive_error])
+    ene_error = jnp.concatenate([zero[None], negative_error])
     discount_with_t0 = jnp.concatenate([jnp.ones((1,), dtype=dtype), jnp.asarray(discount, dtype=dtype)])
     ee_b = epe / discount_with_t0
     eee_b = jax.lax.cummax(ee_b)
@@ -177,7 +189,8 @@ def exposure_profile(
     return ExposureProfile(
         times=np.concatenate([[0.0], np.asarray(times, dtype=np.float64)]),
         epe=epe, ene=ene, ee_b=ee_b, eee_b=eee_b, pfe=pfe, epe_b=epe_b, eepe_b=eepe_b,
-        basel_epe=basel_epe, basel_eepe=basel_eepe, estimates=estimates,
+        basel_epe=basel_epe, basel_eepe=basel_eepe, estimates=estimates, epe_standard_error=epe_error,
+        ene_standard_error=ene_error,
     )
 
 
@@ -313,5 +326,5 @@ def _accumulate_column(total, stored):
 def _ready(profile: ExposureProfile) -> None:
     """Finish reductions without copying arrays or transferring path values to the host."""
     jax.block_until_ready((profile.epe, profile.ene, profile.ee_b, profile.eee_b, profile.pfe,
-                           profile.epe_b, profile.eepe_b,
+                           profile.epe_b, profile.eepe_b, profile.epe_standard_error, profile.ene_standard_error,
                            [tuple(vars(estimate).values()) for estimate in profile.estimates.values()]))

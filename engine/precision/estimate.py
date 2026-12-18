@@ -90,6 +90,18 @@ def replicate_standard_error(estimates):
     return jnp.std(estimates, axis=0, ddof=1) / jnp.sqrt(estimates.shape[0])
 
 
+def mean_standard_error(values, replicates=None):
+    """`[...]` the standard error of the mean over axis 0 of `values` (`[N, ...]`, paths first):
+    with `replicates` (equal-sized independent scrambles, each a contiguous block of paths) the
+    spread of the replicates' means, else that of IID paths (an upper bound for a quasi-random
+    sample, whose error shrinks faster). One empirical SE, not a confidence bound (I-111)."""
+    values = jnp.asarray(values)
+    if replicates is not None and replicates > 1:
+        validate_replicates(values.shape[0], replicates)
+        return replicate_standard_error(jnp.mean(values.reshape((replicates, -1) + values.shape[1:]), axis=1))
+    return jnp.std(values, axis=0, ddof=1) / jnp.sqrt(values.shape[0])
+
+
 def paired_paths(num_paths: int, fraction: float) -> int:
     """How many of `num_paths` are re-run at the reference format for `Precision.paired_fraction`: none at
     0, else `fraction` of them rounded up to whole blocks of `BLOCK` paths (at least one block,

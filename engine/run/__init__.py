@@ -31,6 +31,7 @@ from engine.run.request import (  # noqa: F401
 )
 from engine.run.run_request import (  # noqa: F401
     ANALYTICS,
+    ENGINES,
     ExposureConfig,
     MarketRiskConfig,
     ModelsConfig,
@@ -44,6 +45,7 @@ from engine.run.run_request import (  # noqa: F401
 
 __all__ = [
     "ANALYTICS",
+    "ENGINES",
     "CamConfig",
     "EngineIdentity",
     "ExposureConfig",

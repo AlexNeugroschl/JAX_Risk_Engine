@@ -59,8 +59,7 @@ model was a separate pipeline with known differences from ORE, closed with it
 The whole portfolio at t=0 against ORE, trade by trade, on one sloped market:
 tests/test_shared_portfolio.py, worst case 3.8e-11 (a calibrated Bermudan).
 
-**The assembled pipeline against an ORE simulation** (2026-10-07,
-`tests/support/ore_xva_oracle.py`):
+**The assembled pipeline against an ORE simulation** (2026-10-07, `engine/ore/exposure.py`):
 every trade equals ORE's cube on ORE's own paths, Bermudans and Americans since 2026-10-12
 (I-49: ORE's exposure simulation keeps the model it calibrated when it built the
 trade, which the engine had recalibrated on every path, 0.5–4% apart), and the exposure equals
@@ -86,6 +85,19 @@ by an OREApp run; the column says which.
 | V-8 | `includeReferenceDateEvents = false`: a flow paid on the valuation date has occurred | cashflow.cpp, valuationengine.cpp | Bindings: tests/test_pricing.py |
 | V-9 | A Treasury without credit is `DiscountingRiskyBondEngine` with no credit curve and no security spread, i.e. discounting | discountingriskybondengine.cpp | Bindings: tests/test_shared_portfolio.py |
 | V-10 | Index curves use the index day counter's time `t_dc`; on the engine's ACT/365 grid `t_dc = t` | crossassetmodelscenariogenerator.cpp | Source |
+
+## ORE as an engine, and the comparison call
+
+Since 2026-12-18 (decisions A-30 and A-31) the in-process ORE runs the parity tests use are also an
+engine any run can choose: `"engine": "ore"` on a run request computes its `npv`, `market_risk` and
+`exposure` with ORE (`engine/ore`), the result in the engine's format, and `POST /comparisons` reads
+the engine against it figure by figure ([HTTP API](http-api.md#comparisons-post-comparisons)).
+The translation of the engine's market, trades and settings into ORE's inputs is one code
+(`engine/ore/inputs.py`), shared by the oracles and the engine. ORE's inputs are data there, so each
+ORE run fingerprints exactly what ORE was given, and a stored ORE run (an hours-long baseline) is
+reused as a comparison's oracle until that fingerprint changes. Exposure differs from ORE by
+sampling (each draws its own paths, X-1), so a comparison reads it in Monte Carlo standard errors;
+everything else is read exactly.
 
 ## Where ORE's algorithms actually live
 

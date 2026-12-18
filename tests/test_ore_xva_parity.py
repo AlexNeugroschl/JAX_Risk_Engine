@@ -1,6 +1,6 @@
 """
 The engine's assembled exposure pipeline against ORE's own exposure simulation (I-50; docs/internal/planning/details/ore-parity-validation.md, layers L3 and L4, gate V-4), through
-`tests/support/ore_xva_oracle.py`, on the shared portfolio's sloped two-curve market
+`engine/ore/exposure.py`, on the shared portfolio's sloped two-curve market
 (tests/support/portfolio.py), under both interest-rate models calibrated to a tenor basket:
 
   * the oracle is ORE: its in-memory run of ORE's `Examples/Exposure` swap equals ORE's own
@@ -64,15 +64,16 @@ from engine.market_data.market import CurrencyMarket, Market, index_name
 from engine.models.lgm import Sigma
 from engine.market_simulation.config import CamConfig, HullWhiteConfig, LgmConfig, build_cross_asset_model, simulate
 from engine.market_simulation.scenario_market import build_scenario_market
+from engine.ore.exposure import NETTING_SET_PROFILE, ore_xva_run
+from engine.ore.inputs import DISCOUNT_INDEX, OreInputs, report_columns, run_app
 from engine.pricing.config import LgmSwaptionEngineConfig, PricingConfig
 from engine.pricing.context import simulation_market_today
 from engine.pricing.cube import trade_maturity, value_paths, value_today
 from engine.risk.counterparty.exposure import exposure_profile, netting_set_profile
 from engine.run import PortfolioRequest, RunConfig, price_portfolio
 from tests.support import portfolio as shared
-from tests.support.ore_inputs import DISCOUNT_INDEX, report_columns, run_app, _scratch_dir
 from tests.support.ore_parity_matrix import cells
-from tests.support.ore_xva_oracle import NETTING_SET_PROFILE, implied_states, ore_xva_run
+from tests.support.ore_xva_oracle import implied_states
 
 MODELS = {"LGM": LgmConfig, "HullWhite": HullWhiteConfig}
 BASKET = dict(calibration_expiries=("1Y", "2Y", "3Y"), calibration_terms=("5Y", "4Y", "3Y"))
@@ -437,7 +438,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "reference" / "ORE" / "Examples
 
 @pytest.mark.slow
 def test_the_oracles_in_memory_run_is_ores_file_driven_run_of_an_example():
-    """The oracle's way of running ORE (`tests.support.ore_inputs.run_app` over in-memory
+    """The oracle's way of running ORE (`engine.ore.inputs.run_app` over in-memory
     inputs) is ORE's: `Examples/Exposure`'s single swap (`ore_swapflat.xml`: a five-currency
     cross-asset model calibrated to swaptions, 242 monthly dates, 1000 paths) run both ways by
     the installed ORE gives the same exposure report, to the file's rounding. (The release's own
@@ -450,10 +451,10 @@ def test_the_oracles_in_memory_run_is_ores_file_driven_run_of_an_example():
     read = lambda path: path.read_text(encoding="utf-8")  # noqa: E731
     lines = lambda path: [line.strip() for line in read(path).splitlines()  # noqa: E731
                           if line.strip() and not line.startswith("#")]
-    parameters = ORE.InputParameters()
+    parameters = OreInputs(ORE.Date(5, 2, 2016), lines(inputs / "market_20160205_flat.txt"),
+                           lines(inputs / "fixings_20160205.txt"))
     parameters.setAsOfDate("2016-02-05")
     parameters.setBaseCurrency("EUR")
-    parameters.setResultsPath(_scratch_dir())
     parameters.setAllFixings(True)
     parameters.setEntireMarket(True)
     parameters.setImplyTodaysFixings(True)
@@ -479,9 +480,7 @@ def test_the_oracles_in_memory_run_is_ores_file_driven_run_of_an_example():
     parameters.setExposureProfilesByTrade(True)
     parameters.insertAnalytic("EXPOSURE")
     parameters.insertAnalytic("PFE")
-    in_memory = report_columns(run_app(parameters, ORE.Date(5, 2, 2016), lines(inputs / "market_20160205_flat.txt"),
-                                       lines(inputs / "fixings_20160205.txt"), "exposure_trade_Swap_20"),
-                               "exposure_trade_Swap_20")
+    in_memory = run_app(parameters, "exposure_trade_Swap_20", lambda app: report_columns(app, "exposure_trade_Swap_20"))
 
     root = Path(tempfile.mkdtemp(prefix="ore_example_"))
     shutil.copytree(inputs, root / "Input")

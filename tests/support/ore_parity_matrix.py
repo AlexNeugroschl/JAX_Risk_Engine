@@ -564,9 +564,14 @@ def unclassified_fields() -> List[str]:
 #: as its request's `analytics` list names them (I-87); its settings are the entry points' (`ROOTS`), onto
 #: which tests/test_api_completeness.py proves the run request maps every field.
 ROUTES = {
-    "/health": "", "/version": "", "/config/defaults": "", "/runs/{run_id}": "", "/runs/{run_id}/cancel": "",
+    "/health": "", "/version": "", "/config/defaults": "", "/precision/formats": "", "/runs/{run_id}": "",
+    "/runs/{run_id}/cancel": "",
     "/runs/{run_id}/artifacts/{name}/{chunk}": "",
     "/runs": "npv exposure sensitivities market_risk calibration",
+    # A comparison runs its request's analytics, as POST /runs does (decision A-31).
+    "/comparisons": "npv exposure sensitivities market_risk calibration", "/comparisons/{comparison_id}": "",
+    "/comparisons/{comparison_id}/cancel": "", "/comparisons/{comparison_id}/retry": "",
+    "/comparisons/{comparison_id}/request": "",
 }
 
 

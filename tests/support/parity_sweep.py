@@ -63,11 +63,11 @@ from engine.instruments.treasury import BondConfig, CouponPeriod
 from engine.market_data.day_counts import SUPPORTED_ACCRUAL_DAY_COUNTS
 from engine.market_data.market import CurrencyMarket, Market, SwaptionVolSurface, ZeroCurveConfig, index_name
 from engine.market_simulation.config import DEFAULT_CURVE_TENORS
+from engine.ore.market_risk import business_days_before
 from engine.pricing.config import CALIBRATION_STRATEGIES, LgmSwaptionEngineConfig, PricingConfig, reference_grid_dates
 from engine.risk.greeks.bump import SensitivityConfig
 from engine.risk.market import RateRiskFactors, ShockScenarios, historical_scenarios, monte_carlo_scenarios
 from engine.solvers.roots import SOLVERS
-from tests.support.ore_market_risk_oracle import business_days_before
 
 SHAPES = ("sloped", "inverted", "negative", "flat", "steep first segment", "humped")
 ROLLS = ("one day", "weekend", "coupon", "fixing", "exercise", "long")

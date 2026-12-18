@@ -26,6 +26,7 @@ LAYERS = (
     ("pricing",),
     ("risk",),
     ("run",),
+    ("ore",),                           # ORE as an engine (decision A-30): the run's requests and results
     ("api",),
 )
 #: `engine/risk/`'s kinds, in layers as `LAYERS`: counterparty exposure borrows the quantile

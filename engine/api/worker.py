@@ -15,6 +15,15 @@ result document (`engine.api.results.run_result_document`), with the arrays the 
 for by reference as chunked artifacts (`engine.api.artifacts`). Jobs run one at a time, in
 submission order.
 
+**A run of ORE's** (`engine: "ore"`, decision A-30) runs in a child process (`ore_child`): ORE
+sets process-wide state and holds Python's lock for the whole of a run, and the child's exit
+returns its memory. The child is a fresh interpreter with JAX on the CPU (the accelerators stay
+this process's), ORE's threads the host's logical CPUs (the same numbers as one thread); it
+writes the result document, its artifacts and its outcome to a directory this process reads. The
+worker waits for it, the job's queue slot held, so ORE and the engine never run at once on one
+host. A cancel stops the child's whole process tree at once (`_stop_tree`). A child that outlives
+a killed worker runs on to its end, and its result is never read.
+
 **Cancelling** (I-91): before a job starts and at each phase boundary of its run
 (`engine.run.trace.at_phase_boundaries`: the calibration, the simulation, each trade's pricing,
 the Greeks, ...) the worker looks whether a cancel has reached the job, and stops it there with
@@ -77,7 +86,9 @@ import dataclasses
 import json
 import os
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import warnings
@@ -324,7 +335,7 @@ def run_job(queue: Optional[JobQueue], job: Job, price: Pricer, compiles: "_Comp
     (`Hosts.agree`); a failure of a class the request determines is reported by every host, any
     other stops the worker set (`engine.api.hosts.fail_stop`); the primary closes the row from
     every host's outcome, a job the hosts ended differently failed as `infrastructure`."""
-    before = compiles.count
+    before, before_seconds = compiles.count, compiles.seconds
 
     def stop_if_cancelled(name: str) -> None:
         if hosts.agree(hosts.primary and queue.cancel_requested(job.id)):
@@ -345,20 +356,20 @@ def run_job(queue: Optional[JobQueue], job: Job, price: Pricer, compiles: "_Comp
     outcomes = hosts.outcomes(outcome)
     if not hosts.primary:
         return
-    compiled = compiles.count - before
+    compiled = dict(compiles=compiles.count - before, compile_seconds=compiles.seconds - before_seconds)
     if len(set(outcomes)) > 1:
         ended = ", ".join(f"host {i}: {OUTCOME_NAMES[o]}" for i, o in enumerate(outcomes))
         detail = f"; this host's: {_describe(failure)}" if outcome == FAILED else ""
-        queue.fail(job.id, INFRASTRUCTURE, f"the hosts ended the job differently ({ended}){detail}", compiles=compiled)
+        queue.fail(job.id, INFRASTRUCTURE, f"the hosts ended the job differently ({ended}){detail}", **compiled)
     elif outcome == CANCELLED:
-        queue.cancel_running(job.id, f"cancelled at the {stopped_at!r} phase boundary", compiles=compiled)
+        queue.cancel_running(job.id, f"cancelled at the {stopped_at!r} phase boundary", **compiled)
     elif outcome == FAILED:
-        queue.fail(job.id, failure_class(failure), _describe(failure), compiles=compiled)
+        queue.fail(job.id, failure_class(failure), _describe(failure), **compiled)
     else:
         try:
-            queue.finish(job.id, result.document, compiles=compiled, artifacts=result.artifacts)
+            queue.finish(job.id, result.document, artifacts=result.artifacts, **compiled)
         except Exception as exc:
-            queue.fail(job.id, INFRASTRUCTURE, f"storing the result failed: {_describe(exc)}", compiles=compiled)
+            queue.fail(job.id, INFRASTRUCTURE, f"storing the result failed: {_describe(exc)}", **compiled)
 
 
 def _describe(exc: BaseException) -> str:
@@ -373,13 +384,16 @@ def price_job(job: Job) -> JobResult:
 
 
 def _run_job(job: Job) -> JobResult:
-    """A run request (`engine.run.run`), stopping at a phase boundary once cancelled."""
+    """A run request (`engine.run.run`), stopping at a phase boundary once cancelled; a run of
+    ORE's in a child process (`_run_ore`)."""
     from engine.api.requests import RunRequestSchema
     from engine.api.results import run_result_document
     from engine.run import run
     from engine.run.trace import at_phase_boundaries
 
     schema = RunRequestSchema.model_validate_json(job.request)
+    if schema.engine == "ore":
+        return _run_ore(job)
     request = schema.to_dataclass()
     with at_phase_boundaries(phase_boundary):
         result = _profiled(lambda: run(request), _arrays)
@@ -396,6 +410,102 @@ def _arrays(result) -> tuple:
 #: The work of each job kind (`engine.api.job_queue.KINDS`).
 JOB_KINDS: Dict[str, Pricer] = {RUN: _run_job}
 
+#: How often the worker looks at a cancel while ORE's child runs.
+ORE_POLL_SECONDS = 0.5
+#: What the child leaves in its directory: its outcome, the result document, each artifact's
+#: chunks (`artifacts/<name>/<chunk>`) and its output.
+_OUTCOME, _DOCUMENT, _ARTIFACTS, _OUTPUT = "outcome.json", "result.json", "artifacts", "output.log"
+
+
+class RunFailed(Exception):
+    """A run that failed in a child process, with the failure class the child found and its
+    traceback (`failure_class` reads the class)."""
+
+    def __init__(self, failure_class: str, description: str):
+        super().__init__(description)
+        self.failure_class = failure_class
+
+
+def _run_ore(job: Job) -> JobResult:
+    """A run of ORE's, in a child process (`ore_child`, see the module docstring), stopped at
+    once by a cancel."""
+    with tempfile.TemporaryDirectory(prefix="jax-risk-ore-") as name:
+        directory = Path(name)
+        (directory / "request.json").write_bytes(job.request)
+        command = [sys.executable, "-c", "from engine.api.worker import ore_child; ore_child()", str(directory), job.id]
+        with open(directory / _OUTPUT, "wb") as output:
+            # No stdin: on Windows a child sharing a pipe its parent reads cannot start.
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                       env=dict(os.environ, JAX_PLATFORMS="cpu"), start_new_session=os.name != "nt")
+        try:
+            while True:
+                try:
+                    process.wait(ORE_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    phase_boundary("ore")
+        except BaseException:
+            _stop_tree(process)
+            raise
+        outcome_path = directory / _OUTCOME
+        if not outcome_path.exists():
+            tail = (directory / _OUTPUT).read_text(encoding="utf-8", errors="replace")[-4000:]
+            raise RunFailed(INFRASTRUCTURE, f"ORE's process exited with status {process.returncode} and no outcome; "
+                                            f"its output ends:\n{tail}")
+        outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+        if outcome["status"] != "done":
+            raise RunFailed(outcome["failure_class"], outcome["error"])
+        artifacts = {}
+        for folder in sorted((directory / _ARTIFACTS).iterdir()) if (directory / _ARTIFACTS).is_dir() else ():
+            count = len(list(folder.iterdir()))
+            artifacts[folder.name] = [(folder / str(i)).read_bytes() for i in range(count)]
+        return JobResult((directory / _DOCUMENT).read_text(encoding="utf-8"), artifacts)
+
+
+def _stop_tree(process: subprocess.Popen) -> None:
+    """Stop `process` and every process it started: on Windows its tree (`taskkill /T`, which
+    reaches the interpreter a virtual environment's `python.exe` starts), elsewhere its session."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                       capture_output=True)
+    else:
+        import signal
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+def ore_child(argv: Optional[Sequence[str]] = None) -> None:
+    """The child process of a run of ORE's (`_run_ore`): `argv` (default `sys.argv[1:]`) is the
+    run's directory, which holds its request, and its id. Writes the result document and each
+    artifact's chunks, then the outcome: `done`, or `failed` with the failure class and the
+    traceback."""
+    from engine.api.requests import RunRequestSchema
+    from engine.api.results import run_result_document
+    from engine.ore.run import run as run_ore
+
+    name, run_id = argv if argv is not None else sys.argv[1:]
+    directory = Path(name)
+    try:
+        schema = RunRequestSchema.model_validate_json((directory / "request.json").read_bytes())
+        result = run_ore(schema.to_dataclass(), threads=os.cpu_count() or 1)
+        document, artifacts = run_result_document(result, schema, run_id, f"/runs/{run_id}/artifacts")
+        for artifact, chunks in artifacts.items():
+            folder = directory / _ARTIFACTS / artifact
+            folder.mkdir(parents=True)
+            for i, chunk in enumerate(chunks):
+                (folder / str(i)).write_bytes(bytes(chunk))
+        (directory / _DOCUMENT).write_text(document.model_dump_json(), encoding="utf-8")
+        outcome = {"status": "done"}
+    except Exception as exc:
+        outcome = {"status": "failed", "failure_class": failure_class(exc), "error": _describe(exc)}
+    (directory / f"{_OUTCOME}.part").write_text(json.dumps(outcome), encoding="utf-8")
+    (directory / f"{_OUTCOME}.part").replace(directory / _OUTCOME)
+
 
 def failure_class(exc: BaseException) -> str:
     """The failure class of a job that raised `exc`, by the exception's type. The route has
@@ -405,6 +515,8 @@ def failure_class(exc: BaseException) -> str:
     from engine.instruments.schedules import MissingFixingError
     from engine.precision import ImplicitPromotionError
 
+    if isinstance(exc, RunFailed):  # a child process's run, classified there
+        return exc.failure_class
     if isinstance(exc, (KeyError, MissingFixingError)):  # a curve, currency or fixing not supplied
         return MISSING_MARKET_DATA
     if isinstance(exc, (NotImplementedError, UnsupportedDayCountError)):
@@ -419,21 +531,22 @@ def failure_class(exc: BaseException) -> str:
 
 
 class _CompileCounter:
-    """XLA programs this process has had to build, compiled or read from the persistent cache:
-    JAX's `backend_compile_duration` event, recorded on every miss of its in-memory caches
-    (`jax._src.interpreters.pxla`). A repeated job shape adds nothing."""
+    """XLA programs this process has had to build, compiled or read from the persistent cache, and
+    the seconds they took: JAX's `backend_compile_duration` event, recorded on every miss of its
+    in-memory caches (`jax._src.interpreters.pxla`). A repeated job shape adds nothing."""
 
     EVENT = "/jax/core/compile/backend_compile_duration"
 
     def __init__(self):
         import jax.monitoring
 
-        self.count = 0
+        self.count, self.seconds = 0, 0.0
         jax.monitoring.register_event_duration_secs_listener(self)
 
     def __call__(self, event: str, duration: float, **kwargs) -> None:
         if event == self.EVENT:
             self.count += 1
+            self.seconds += duration
 
     def close(self) -> None:
         import jax.monitoring

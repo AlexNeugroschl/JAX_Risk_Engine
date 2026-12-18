@@ -7,6 +7,8 @@ the engine's one way in, from Python and, through `engine.api`, over HTTP.
       market        today's `Market`
       portfolio     the trades, each valued on `market.asof`
       analytics     what to compute: "npv", "exposure", "sensitivities", "market_risk", "calibration"
+      engine        who computes it: "jax", this engine (`run`), or "ore", ORE itself
+                    (`engine.ore.run`, decision A-30)
       config        `RunRequestConfig`, how to compute it, one section per ORE file:
         base_currency   ore.xml's `baseCurrency`: the reporting currency, the simulation's domestic one
         models          simulation.xml's `CrossAssetModel`: the model per currency, FX and equity
@@ -79,6 +81,8 @@ ANALYTICS = ("npv", "exposure", "sensitivities", "market_risk", "calibration")
 PORTFOLIO_ANALYTICS = ("npv", "exposure", "sensitivities")
 #: The analytics that price the portfolio.
 TRADE_ANALYTICS = PORTFOLIO_ANALYTICS + ("market_risk",)
+#: Who computes a run: this engine (`run`) or ORE itself (`engine.ore.run`, decision A-30).
+ENGINES = ("jax", "ore")
 
 
 @dataclass(frozen=True)
@@ -217,8 +221,11 @@ class RunRequest:
     portfolio: Tuple[TradeConfig, ...] = ()
     config: RunRequestConfig = field(default_factory=RunRequestConfig)
     include_npv_cube: bool = True
+    engine: str = "jax"
 
     def __post_init__(self):
+        if self.engine not in ENGINES:
+            raise ValueError(f"engine: one of {list(ENGINES)}; got {self.engine!r}")
         if not isinstance(self.market, Market):
             raise TypeError(f"market must be today's Market; got {type(self.market).__name__}")
         if not isinstance(self.config, RunRequestConfig):
@@ -245,6 +252,8 @@ class RunResult:
         (`engine.run.checks`); empty when every value is finite.
     warnings: the run's own warnings (the analytics' are in their results), e.g. non-finite
         values under `config.checks.nonfinite="warn"`.
+    ore_inputs_sha256: a run of ORE's (`engine.ore.run`), the fingerprint of everything ORE was
+        given; None for the engine's.
     """
     request: RunRequest
     engine: EngineIdentity
@@ -254,6 +263,7 @@ class RunResult:
     numerics: dict = field(default_factory=dict)
     nonfinite: Dict[str, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    ore_inputs_sha256: Optional[str] = None
 
     @property
     def trade_ids(self) -> List[str]:
@@ -272,7 +282,13 @@ def run(request: RunRequest) -> RunResult:
     (`engine.precision.enforcement`, I-130), by JAX settings of this thread alone; the caller's own
     are unchanged. An operation that would change a value's format by implicit promotion raises
     `ImplicitPromotionError`, naming it and its source line; and when no setting names float64,
-    64-bit mode is off, so none can exist."""
+    64-bit mode is off, so none can exist.
+
+    A request for ORE (`engine="ore"`) is refused: ORE runs in a process of its own
+    (`engine.ore.run`, through the engine worker)."""
+    if request.engine != "jax":
+        raise ValueError(f"engine={request.engine!r}: this is the engine's run; ORE's is engine.ore.run, which the "
+                         f"engine worker runs in a process of its own")
     with run_formats(request.config.precision):
         return _run(request)
 

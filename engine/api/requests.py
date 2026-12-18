@@ -4,7 +4,7 @@ The run request on the wire (decision A-2, I-87): `RunRequestSchema` (`POST /run
 (`tests/test_api_completeness.py` fails on a setting without a field, and on a field whose value
 does not arrive in the engine's configuration):
 
-    {"market": ..., "portfolio": [...], "analytics": ["npv", "exposure", ...],
+    {"market": ..., "portfolio": [...], "analytics": ["npv", "exposure", ...], "engine": "jax",
      "config": {"base_currency", "models", "simulation", "pricing", "sensitivity", "exposure",
                 "market_risk", "precision"},
      "outputs": {"npv_cube", "exercised", "pnl"}, "idempotency_key": ..., "keep": false}
@@ -13,6 +13,9 @@ does not arrive in the engine's configuration):
     equity spots);
   * `portfolio`: trades that name their currency and index but carry no model or curve of their
     own (audit A-3, I-63), each valued on `market.asof`;
+  * `engine`: who computes the run, `"jax"` (this engine, the default) or `"ore"` (ORE itself,
+    decision A-30, `engine.ore.run`: the analytics, inputs and settings ORE can run, the rest
+    refused by name);
   * `config`: one section per ORE file (`engine.run.RunRequestConfig`): the model per currency
     (`"model": "LGM"`, the default, or `"HullWhite"`) in `models`, the simulation grid in
     `simulation`, the engine per product, the Greeks method and ORE's sensitivity settings, the
@@ -50,6 +53,7 @@ from engine.instruments.treasury import BondConfig, CouponPeriod
 from engine.market_data.market import CurrencyMarket, EquityMarket, Market, SwaptionVolSurface, ZeroCurveConfig
 from engine.market_simulation.config import DEFAULT_CURVE_TENORS, HullWhiteConfig, LgmConfig
 from engine.models.lgm import Sigma
+from engine.ore.run import validate as validate_ore
 from engine.precision import (
     FORMAT_NAMES, OFFSETS, OVERRIDES, RETIRED_SHAPE as RETIRED_PRECISION_SHAPE, ROUNDINGS, STAGES, Precision,
     StagePrecision, ExecutionPolicy, InternalPrecision, ProductOptions,
@@ -59,7 +63,7 @@ from engine.pricing.cube import DEFAULT_REPORTING_CURRENCY, PRODUCTS
 from engine.risk.market import MonteCarloScenarios, RateRiskFactors, historical_scenarios
 from engine.risk.greeks.bump import SensitivityConfig
 from engine.run import (
-    ANALYTICS, ExposureConfig, GreeksConfig, MarketRiskConfig, ModelsConfig, ResultChecks, RunRequest,
+    ANALYTICS, ENGINES, ExposureConfig, GreeksConfig, MarketRiskConfig, ModelsConfig, ResultChecks, RunRequest,
     RunRequestConfig, SimulationParameters, validate_run,
 )
 from engine.solvers.roots import DEFAULT_SOLVER, SOLVERS
@@ -805,6 +809,7 @@ class RunRequestSchema(_Strict):
     market: MarketSchema
     portfolio: List[MarketTradeSchema] = Field(default_factory=list)
     analytics: List[AnalyticName]
+    engine: Literal[ENGINES] = "jax"
     config: RunRequestConfigSchema = Field(default_factory=RunRequestConfigSchema)
     outputs: OutputsSchema = Field(default_factory=OutputsSchema)
     #: A caller's key for this submission (I-89): the same key with the same body is the run
@@ -819,14 +824,22 @@ class RunRequestSchema(_Strict):
         portfolio, config = tuple(_trades(self.portfolio, market)), self.config.to_dataclass(market)
         return _named("portfolio", lambda: RunRequest(market=market, analytics=tuple(self.analytics),
                                                       portfolio=portfolio, config=config,
-                                                      include_npv_cube=self.outputs.npv_cube != "none"))
+                                                      include_npv_cube=self.outputs.npv_cube != "none",
+                                                      engine=self.engine))
 
     def check(self) -> RunRequest:
-        """Refuse what `engine.run.run` would refuse, before the run is queued (`validate_run`: no
-        JAX work, the Monte Carlo scenarios not drawn), and an output of an analytic not
-        requested; the request, built."""
+        """Refuse what the run's engine would refuse, before the run is queued: `engine.run.run`'s
+        `validate_run` (no JAX work, the Monte Carlo scenarios not drawn), or ORE's
+        `engine.ore.run.validate` (no ORE run); and an output of an analytic not requested. The
+        request, built."""
         request = self.to_dataclass()
-        validate_run(request)
+        if request.engine == "ore":
+            validate_ore(request)
+            if self.outputs.exercised != "none":
+                raise ValueError("outputs.exercised: each option's exercise decisions are the engine's alone (engine: "
+                                 "'jax'); ORE's exposure run does not report them")
+        else:
+            validate_run(request)
         default = OutputsSchema()
         for name, analytic in OutputsSchema.PRODUCED_BY.items():
             if getattr(self.outputs, name) != getattr(default, name) and analytic not in self.analytics:

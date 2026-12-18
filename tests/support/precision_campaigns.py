@@ -80,7 +80,7 @@ from tests.support.precision_harness import (
     COMPUTE, SCALED, Case, MarketRiskCampaign, Measurements, PortfolioCampaign, compute_cases, measure, storage_cases,
     summary, throughout_case,
 )
-from engine.precision import Precision, ProductOptions, StagePrecision
+from engine.precision import Precision, StagePrecision, format_precision
 from engine.risk.market import covariance_from_history
 from engine.risk.market.factors import curve_name
 
@@ -226,8 +226,7 @@ def comparison_cases():
     setting names float64, so every case is the same arithmetic on a CPU, a GPU and a TPU; the
     float64 reference is ORE's and the engine's own on a CPU. A device without units for a format
     emulates it, and the report says so."""
-    return tuple(Case(name, Precision.research(profile="float32", pricing=StagePrecision(
-        "float32", name, "float32", product=ProductOptions.single(name)))) for name in COMPUTE)
+    return tuple(Case(name, format_precision(name)) for name in COMPUTE)
 
 
 def comparison(single=False) -> MarketRiskCampaign:

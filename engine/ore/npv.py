@@ -1,11 +1,11 @@
 """
-ORE's t=0 values of a portfolio, run in-process: the reference the engine's today's values are
-validated against beyond the shared portfolio (tests/test_ore_parity_sweep.py; I-116).
+ORE's t=0 values of a portfolio, run in-process: ORE's `npv` analytic as an engine
+(`engine.ore.run`), and the reference the engine's today's values are validated against beyond the
+shared portfolio (tests/test_ore_parity_sweep.py; I-116).
 
-Test tooling, not a pricer: the engine never imports it. One `OREApp` run of ORE's `NPV`
-analytic over in-memory inputs (`tests.support.ore_inputs.portfolio_inputs`): the engine's
-market, its trades as ORE's trade XML on the engine's own schedules, and ORE's engines as the
-engine's `PricingConfig` configures them (`DiscountingSwapEngine`, the Bachelier
+One `OREApp` run of ORE's `NPV` analytic over in-memory inputs (`engine.ore.inputs.portfolio_inputs`):
+the engine's market, its trades as ORE's trade XML on the engine's own schedules, and ORE's engines
+as the engine's `PricingConfig` configures them (`DiscountingSwapEngine`, the Bachelier
 `BlackMultiLegOptionEngine`, the LGM grid engine with its calibration, `DiscountingRiskyBondEngine`).
 Each trade is ORE's trade as booked, its position and settlement included: a short option's
 value is ORE's `OptionWrapper`'s, and a cash-settled Bermudan's ORE's approximation of it by the
@@ -25,8 +25,8 @@ from dataclasses import dataclass
 from typing import Dict, Sequence
 
 from engine.market_data.market import Market
+from engine.ore.inputs import log_lines, portfolio_inputs, report_columns
 from engine.pricing.config import PricingConfig
-from tests.support.ore_inputs import log_lines, portfolio_inputs, report_columns
 
 #: ORE's structured log message of a trade that failed to build.
 _BUILD_ERROR = re.compile(r"StructuredMessage (\{.*\})")
@@ -34,21 +34,25 @@ _BUILD_ERROR = re.compile(r"StructuredMessage (\{.*\})")
 
 @dataclass(frozen=True)
 class OreNpvRun:
-    """ORE's NPV of every trade it built, by trade id, in the trade's currency; and each trade it
-    refused to build, with ORE's message."""
+    """ORE's NPV of every trade it built, by trade id, in the trade's currency; each trade it
+    refused to build, with ORE's message; and the fingerprint of ORE's inputs
+    (`engine.ore.inputs.OreInputs.sha256`)."""
     npv: Dict[str, float]
     refused: Dict[str, str]
+    inputs_sha256: str = ""
 
 
-def ore_npv_run(market: Market, trades: Sequence, pricing: PricingConfig = PricingConfig()) -> OreNpvRun:
-    """ORE's NPVs of `trades` on `market` (see the module docstring). Raises `RuntimeError` with
-    ORE's messages if the market fails to build or no trade builds."""
-    run = portfolio_inputs(market, trades, pricing, "the NPV oracle")
+def ore_npv_run(market: Market, trades: Sequence, pricing: PricingConfig = PricingConfig(),
+                threads: int = 1) -> OreNpvRun:
+    """ORE's NPVs of `trades` on `market` (see the module docstring), its trades split over
+    `threads` of ORE's own. Raises `RuntimeError` with ORE's messages if the market fails to build
+    or no trade builds."""
+    run = portfolio_inputs(market, trades, pricing, "ORE's NPV")
     run.parameters.insertAnalytic("NPV")
-    report = report_columns(run.run("npv"), "npv")
+    report, log = run.run("npv", lambda app: (report_columns(app, "npv"), log_lines()), threads=threads)
     npvs = dict(zip(report["TradeId"], (float(v) for v in report["NPV"])))
     refused = {}
-    for line in log_lines():
+    for line in log:
         match = _BUILD_ERROR.search(line)
         if not match:
             continue
@@ -59,4 +63,4 @@ def ore_npv_run(market: Market, trades: Sequence, pricing: PricingConfig = Prici
     missing = [t.trade_id for t in trades if t.trade_id not in npvs and t.trade_id not in refused]
     if missing:
         raise RuntimeError(f"ORE's NPV report has no row for {missing}, and no build error says why")
-    return OreNpvRun(npvs, refused)
+    return OreNpvRun(npvs, refused, run.parameters.sha256())

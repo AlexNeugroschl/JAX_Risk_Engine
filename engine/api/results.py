@@ -151,6 +151,9 @@ class ExposureProfileSchema(BaseModel):
     #: ORE's Basel EPE_B / EEPE_B at the one-year horizon.
     basel_epe: Optional[float] = None
     basel_eepe: Optional[float] = None
+    #: The Monte Carlo standard errors of `epe` and `ene` (not ORE's; null in a run of ORE's).
+    epe_standard_error: Optional[List[float]] = None
+    ene_standard_error: Optional[List[float]] = None
 
     @classmethod
     def from_dataclass(cls, profile: ExposureProfile) -> "ExposureProfileSchema":
@@ -162,6 +165,8 @@ class ExposureProfileSchema(BaseModel):
             pfe={key: as_list(values) for key, values in profile.pfe.items()},
             epe_b=optional(profile.epe_b), eepe_b=optional(profile.eepe_b),
             basel_epe=profile.basel_epe, basel_eepe=profile.basel_eepe,
+            epe_standard_error=optional(profile.epe_standard_error),
+            ene_standard_error=optional(profile.ene_standard_error),
         )
 
 
@@ -273,14 +278,15 @@ class ExposureSectionSchema(BaseModel):
     each list indexed like `times`, whose first entry is the as-of date and the rest `dates`;
     the cube `[scenario, date, trade]` on `dates` and each option's exercise decisions
     `[scenario, date, option]` (whether the holder has exercised on the path on or before the
-    date) as `outputs` asked; the measure (I-11), the precision as run (I-12), and each product's
-    pricing settings (`model=fixed`: an option keeps the model calibrated when it was built, A-24)."""
+    date) as `outputs` asked; the measure (I-11), the precision as run (I-12; null for ORE's run,
+    which has no precision report), and each product's pricing settings (`model=fixed`: an option
+    keeps the model calibrated when it was built, A-24)."""
     dates: List[str]
     netting_set: ExposureProfileSchema
     npv_cube: Optional[ArrayOutputSchema] = None
     exercised: Optional[ArrayOutputSchema] = None
     measure: str
-    precision: PrecisionReportSchema
+    precision: Optional[PrecisionReportSchema] = None
     pricing_settings: Dict[str, str]
 
 
@@ -362,11 +368,15 @@ class CalibrationSectionSchema(BaseModel):
 
 
 class EngineIdentitySchema(BaseModel):
-    """`engine.run.EngineIdentity`: what computed the result. `revision` is the engine's git
-    commit (null outside a checkout), `modified` whether its tracked files differed from it."""
+    """`engine.run.EngineIdentity`: what computed the result. `name` is who: the engine
+    (`jax-risk-engine`) or ORE (`ore`, decision A-30); `revision` the engine's git commit (null
+    outside a checkout), `modified` whether its tracked files differed from it, `source_sha256`
+    the fingerprint of the engine's source files."""
+    name: str = "jax-risk-engine"
     version: str
     revision: Optional[str] = None
     modified: Optional[bool] = None
+    source_sha256: str = ""
     jax: str
     jaxlib: str
     ore: str
@@ -381,7 +391,8 @@ class RunResultSchema(BaseModel):
     analytic, null for the others; `npv` the portfolio's value today, the sum of the rows';
     every amount in `base_currency`; `warnings` every analytic's and the run's own; `nonfinite`
     the count of NaN and infinite values per computed array that has any (`config.checks`,
-    `engine.run.checks`), empty when all are finite."""
+    `engine.run.checks`), empty when all are finite; `ore_inputs_sha256`, for a run of ORE's,
+    the fingerprint of everything ORE was given (`engine.ore.run.inputs_sha256`)."""
     run_id: str
     analytics: List[str]
     asof: str
@@ -397,6 +408,7 @@ class RunResultSchema(BaseModel):
     calibration: Optional[CalibrationSectionSchema] = None
     warnings: List[str] = Field(default_factory=list)
     nonfinite: Dict[str, int] = Field(default_factory=dict)
+    ore_inputs_sha256: Optional[str] = None
 
 
 def run_result_document(result: RunResult, schema: RunRequestSchema, run_id: str,
@@ -440,7 +452,8 @@ def run_result_document(result: RunResult, schema: RunRequestSchema, run_id: str
         run_id=run_id, analytics=list(request.analytics), asof=request.market.asof.ISO(),
         base_currency=request.config.base_currency, engine=EngineIdentitySchema.from_dataclass(result.engine),
         config=schema.config, numerics=result.numerics, trades=rows, npv=float(portfolio.base_npv) if portfolio is not None else None,
-        warnings=list(dict.fromkeys(warnings + list(result.warnings))), nonfinite=dict(result.nonfinite), **sections)
+        warnings=list(dict.fromkeys(warnings + list(result.warnings))), nonfinite=dict(result.nonfinite),
+        ore_inputs_sha256=result.ore_inputs_sha256, **sections)
     return document, chunks
 
 
@@ -460,7 +473,8 @@ def _exposure_section(result: RunResult, output) -> ExposureSectionSchema:
         netting_set=ExposureProfileSchema.from_dataclass(portfolio.exposure),
         npv_cube=output(portfolio.npv_cube, "npv_cube", ("scenario", "date", "trade"), "trade", ids),
         exercised=output(exercised, "exercised", ("scenario", "date", "option"), "option", options),
-        measure=portfolio.measure, precision=PrecisionReportSchema.from_dataclass(portfolio.precision),
+        measure=portfolio.measure,
+        precision=PrecisionReportSchema.from_dataclass(portfolio.precision) if portfolio.precision is not None else None,
         pricing_settings=request.config.pricing.kernel_settings(_products(request), recalibrated=False))
 
 
@@ -521,7 +535,11 @@ class RunStatusSchema(BaseModel):
     While pending, `error` says why no engine worker is running it, if one cannot (I-77, I-106).
     `cancel_requested` is set once a cancel reached a running run, which stops at its next phase
     boundary (I-91). `kind` is `run`, or for a job a version-2 queue held, the kind of the route
-    it was submitted to (its result that route's document). Times are ISO 8601 UTC."""
+    it was submitted to (its result that route's document). Times are ISO 8601 UTC, and
+    `submitted_at`, `started_at` and `finished_at` the same as seconds since the epoch (what a
+    comparison times a run by). `worker` is the engine worker that ran it (`host:pid`), `compiles`
+    and `compile_seconds` the XLA programs it had to build and the time they took; `origin`, for
+    a run copied from another host by a comparison, where it ran."""
     run_id: str
     kind: Literal["run", "portfolio", "market-risk"] = "run"
     status: RunStatus
@@ -533,6 +551,13 @@ class RunStatusSchema(BaseModel):
     submitted: Optional[str] = None
     started: Optional[str] = None
     finished: Optional[str] = None
+    submitted_at: Optional[float] = None
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    worker: Optional[str] = None
+    compiles: Optional[int] = None
+    compile_seconds: Optional[float] = None
+    origin: Optional[str] = None
 
 
 class WorkerHealthSchema(BaseModel):

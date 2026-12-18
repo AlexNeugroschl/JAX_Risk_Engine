@@ -2,7 +2,7 @@
 ORE parity beyond the shared portfolio (I-116): seeded random markets, portfolios and settings
 (tests/support/parity_sweep.py) against ORE run in-process, for every analytic the oracles reach.
 
-    today's values   ORE's NPV analytic (tests/support/ore_npv_oracle.py): every trade, and every
+    today's values   ORE's NPV analytic (engine/ore/npv.py): every trade, and every
                      trade ORE refuses to build refused by the engine too
     sensitivities    ORE's sensitivity analytic (tests/support/ore_sensitivity_oracle.py): every
                      bump Greek of every trade, Theta across the case's roll (a day, a weekend,
@@ -75,6 +75,7 @@ import ORE
 import pytest
 
 from engine.calibration.lgm import CalibrationError
+from engine.ore.npv import ore_npv_run
 from engine.pricing.cube import value_today
 from engine.risk.greeks.ad import portfolio_greeks
 from engine.risk.greeks.bump import portfolio_sensitivities
@@ -83,7 +84,6 @@ from engine.risk.market.var_es import compute_risk_metrics
 from engine.run import GreeksConfig
 from tests.support.ore_calibration_replay import calibration_tables, ores_fit_correction
 from tests.support.ore_market_risk_oracle import ore_market_risk_run, ore_trade_pnl_with_log
-from tests.support.ore_npv_oracle import ore_npv_run
 from tests.support.ore_parity_matrix import cells
 from tests.support.ore_sensitivity_oracle import ore_sensitivity_run
 from tests.support.parity_sweep import fixed_sample, full_sweep
