@@ -222,6 +222,15 @@ class TestTheCheckBeforeAnyWork:
             with pytest.raises(ValueError, match=message.replace("(", r"\(")):
                 validate_run(RunRequest(shared.market(), analytics, _trades(), config))
 
+    def test_only_market_risk_reads_a_repriced_tail(self):
+        """Decision A-28: an exposure run has no VaR/ES tail to reprice."""
+        precision = Precision(tail_fraction=0.1)
+        with pytest.raises(ValueError, match=r"config.precision.tail_fraction \(a repriced VaR/ES tail\): no requested"):
+            validate_run(_request(("exposure",), config=dataclasses.replace(_config(), precision=precision)))
+        for analytics in (("market_risk",), ("exposure", "market_risk")):
+            validate_run(RunRequest(shared.market(), analytics, _trades(),
+                                    _only_read(dataclasses.replace(_config(), precision=precision), analytics)))
+
     def test_the_precision_each_analytic_reads_is_accepted(self):
         f32 = StagePrecision("float32", "float32", "float32")
         validate_run(_request(("exposure",), config=dataclasses.replace(_config(), precision=Precision.throughout("float32"))))

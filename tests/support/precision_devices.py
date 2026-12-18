@@ -7,10 +7,13 @@ run this check to qualify the actual compiler/device, and after a JAX or driver 
 
     python -m tests.support.precision_devices [--platform gpu]
 
-A format the device runs natively (`product_execution`) must equal the CPU's emulation up to the
-order of the sums in the accumulate format, or, for a product format (TensorFloat-32, bfloat16 passes), up to the
-device's own rounding of the operands (a few of the format's unit roundoffs); an emulated one
-must equal it up to the sums' order. On an RTX 5060 (2026-10-10, jax 0.10.2) this check found
+A format below float32 the device runs natively (`product_execution`) must equal the CPU's
+emulation within the format's own rounding (`qualification_tolerance`): matrix units may sum
+with less internal precision than float32, as an H100's FP8 units do (2.1e-4 of `|a| @ |b|`,
+October 2026, against FP8's own 6%), or round a product format's operands themselves
+(TensorFloat-32, bfloat16 passes; four unit roundoffs). float32, float64 and every emulated
+format must equal it up to the sums' order. Until 2026-12-17 a native FP8 product was held to
+float32's bar, which failed the H100's cuBLAS route in 39 of 84 cases. On an RTX 5060 (2026-10-10, jax 0.10.2) this check found
 XLA's FP8 product 70% off for some shapes and its bfloat16 passes (`BF16_BF16_F32_X3`) a single
 pass's error for some shapes (XLA's faults, not the card's: its Triton GEMM emitter for FP8, and a
 matrix-vector product compiled without the algorithm; I-97). These are local compiler
@@ -100,6 +103,23 @@ def native_fp8_requirement(operations):
         and r.get("native_fp8_instructions", {}).get("verified", False) for r in selected)
 
 
+def qualification_tolerance(fmt, accumulate: str, execution: str) -> float:
+    """How far, relative to `|a| @ |b|`, a device's product may be from the CPU's emulation of the
+    same arithmetic (see the module docstring).
+
+    Emulated, and in float32 or float64, the device multiplies the same values in the accumulate
+    format, so only the sums' order differs: 64 of its unit roundoffs. Native below float32, the
+    device's matrix units may also sum with less internal precision than float32 (an H100's FP8
+    units, October 2026: 2.1e-4, where FP8 itself rounds by up to 6%) or round a product format's
+    operands themselves (TensorFloat-32, the bfloat16 passes): the bound is the format's own
+    rounding, one unit roundoff for a format with a dtype and four for a product format. A
+    device fault is larger: XLA's Triton FP8 product on an RTX 5060 is 54-79% off (I-97)."""
+    import numpy as np
+    if execution != "native" or not fmt.below_float32:
+        return 64 * float(np.finfo(accumulate).eps) / 2
+    return (1 if fmt.product == "dtype" else 4) * 2. ** -(fmt.mantissa_bits + 1)
+
+
 def normalized_error(actual, expected, scale):
     """Absolute-product normalization, including exact zero products and non-finite failures."""
     import numpy as np
@@ -173,9 +193,7 @@ def qualify(device, formats=None, out=None, *, roundings=("nearest", "stochastic
                 expected = np.asarray(program(a, b, policy), np.float64)
             scale = np.abs(a) @ np.abs(b)
             error = normalized_error(actual, expected, scale)
-            tolerance = 64 * np.finfo(arithmetic.accumulate).eps / 2
-            if fmt.product != "dtype" and execution == "native":
-                tolerance = 4 * 2. ** -(fmt.mantissa_bits + 1)
+            tolerance = qualification_tolerance(fmt, arithmetic.accumulate, execution)
             lowering = fp8_lowering(hlo)
             artifact = f"operation-{len(rows):04d}.hlo.txt"
             if out is not None:

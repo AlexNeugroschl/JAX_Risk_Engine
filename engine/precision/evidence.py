@@ -12,7 +12,7 @@ module, by case: `evidence_json`). A row:
 
     campaign, case   the campaign and case of the harness that measured it
     combination      the precision of the stages its figure depends on (`combination`)
-    paired           the paired float64 sample's share of the paths, for a figure the sample
+    paired           the paired sample's share of the paths, for a figure the sample
                      corrects (`RunFigures.corrected`); 0 otherwise
     scope            a product ("swap", ...: the worst of the campaign's trades of it) or the
                      aggregate ("netting_set", "portfolio")

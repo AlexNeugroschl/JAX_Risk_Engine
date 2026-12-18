@@ -42,7 +42,8 @@ with a `400` and queues nothing):
     calibration retain declared FP64 requirements); execution requirements apply to every analytic.
     Each analytic refuses a precision setting it
     does not read (I-95): market risk has no scenario market (`precision.market`) and its
-    shifts no products (`precision.simulation.compute` other than its accumulate format);
+    shifts no products (`precision.simulation.compute` other than its accumulate format), and
+    only market risk has a tail to reprice (`precision.tail_fraction`, decision A-28);
   - then each analytic's own validation (`engine.run.pipeline.validate_request`,
     `engine.risk.market.run.validate_portfolio` and `validate_scenarios`), on scenarios not yet
     drawn (`MonteCarloScenarios`).
@@ -59,11 +60,11 @@ from engine.market_simulation.config import (
     DEFAULT_CURVE_TENORS, CamConfig, IrModelConfig, LgmConfig, Volatility,
 )
 from engine.market_simulation.sharding import whole_on_every_host
-from engine.precision import ExecutionPolicy, Precision, StagePrecision, require_precision, run_formats
+from engine.precision import ExecutionPolicy, Precision, require_precision, run_formats
 from engine.pricing.config import PricingConfig
 from engine.pricing.cube import DEFAULT_REPORTING_CURRENCY, require_unique_ids
 from engine.risk.market import MarketRiskRequest, MarketRiskResult
-from engine.risk.market.run import validate_portfolio, validate_scenarios, _run_market_risk
+from engine.risk.market.run import validate_portfolio, validate_scenarios, validate_tail, _run_market_risk
 from engine.risk.market.scenarios import MonteCarloScenarios, ShockScenarios, shock_scenarios
 from engine.risk.market.var_es import validate_quantiles
 from engine.run.checks import ResultChecks, check_results
@@ -352,6 +353,7 @@ def validate_run(request: RunRequest, *, execution: bool = False):
         validate_portfolio(list(request.portfolio), request.market, config.pricing, config.precision, risk.quantiles,
                            risk.batch_size, config.base_currency)
         validate_scenarios(list(request.portfolio), request.market, config.precision, risk.scenarios)
+        validate_tail(config.precision, risk.scenarios.num_scenarios, risk.quantiles)
     if request.wants("calibration"):
         _check_calibration(request)
     if execution:
@@ -413,6 +415,9 @@ def _check_sections(request: RunRequest) -> None:
         _check_models_for_calibration(config.models, request.analytics)
     if request.wants("market_risk"):
         _check_market_risk_precision(config.precision)
+    elif config.precision.tail_fraction:
+        raise ValueError(_unread("config.precision.tail_fraction (a repriced VaR/ES tail)", ("market_risk",),
+                                 request.analytics))
 
 
 def _unread(what: str, readers: Sequence[str], analytics: Sequence[str]) -> str:

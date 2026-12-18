@@ -45,15 +45,49 @@ def wire(value):
 
 
 def request_body(campaign, paths, seed, label, output):
-    """Identical synthetic histories for both engines, built outside the API timer.
+    """The run request of one seed, identical for both engines but its precision, built outside
+    the API timer: a market-risk workload's (`market_risk_body`) or an exposure workload's
+    (`exposure_body`)."""
+    from engine.api.requests import PrecisionSchema, RunRequestSchema
+    from engine.precision import Precision
+
+    precision = Precision() if label == "float64" else next(c.precision for c in campaign.cases if c.label == label)
+    trades = []
+    for trade in campaign.trades:
+        body = wire(trade)
+        body.pop("evaluation_date")
+        body["trade_type"] = trade.product
+        trades.append(body)
+    body = {"market": wire(campaign.market), "portfolio": trades,
+            **(market_risk_body if campaign.kind == "market_risk" else exposure_body)(campaign, paths, seed, output)}
+    body["config"].update(pricing=wire(campaign.pricing),
+                          precision=PrecisionSchema.from_dataclass(precision).model_dump(mode="json"))
+    schema = RunRequestSchema.model_validate(body)
+    schema.check()
+    return schema.model_dump(mode="json")
+
+
+def exposure_body(campaign, paths, seed, output):
+    """The exposure analytic of the campaign's simulation at `paths` paths from `seed`: its models,
+    dates and PFE quantile, no cube in the result (ORE's run writes none either)."""
+    simulation = campaign.scenarios(paths, seed)
+    models = {currency: {"model": "LGM", **wire(model)} for currency, model in simulation.ir.items()}
+    return {"analytics": ["exposure"], "outputs": {"npv_cube": "none"},
+            "config": {"models": {"ir": models, "bootstrap_tolerance": simulation.bootstrap_tolerance},
+                       "simulation": {"dates": [d.ISO() for d in simulation.dates], "samples": simulation.samples,
+                                      "seed": simulation.seed, "curve_tenors": list(simulation.curve_tenors),
+                                      "swaption_vol_decay": simulation.swaption_vol_decay},
+                       "exposure": {"pfe_quantiles": list(campaign.pfe_quantiles)}}}
+
+
+def market_risk_body(campaign, paths, seed, output):
+    """Identical synthetic histories for both engines.
 
     history[i+h] - history[i] represents each existing campaign's Sobol shock.
     ORE's native HISTSIM_VAR and the public JAX API can both consume this history.
     These are synthetic research inputs, not observed historical market data.
     """
     import numpy as np
-    from engine.api.requests import PrecisionSchema, RunRequestSchema
-    from engine.precision import Precision
 
     factors = campaign.scenarios(paths, seed)
     shifts = np.asarray(factors.shifts)
@@ -62,29 +96,33 @@ def request_body(campaign, paths, seed, label, output):
     levels[:horizon] = np.concatenate([np.asarray(c.rates) for c in factors.factors.curves])
     for i, shift in enumerate(shifts):
         levels[i + horizon] = levels[i] + shift
-    precision = Precision() if label == "float64" else next(c.precision for c in campaign.cases if c.label == label)
-    trades = []
-    for trade in campaign.trades:
-        body = wire(trade)
-        body.pop("evaluation_date")
-        body["trade_type"] = trade.product
-        trades.append(body)
-    market = wire(campaign.market)
-    body = {"market": market, "portfolio": trades, "analytics": ["market_risk"],
-            "config": {"pricing": wire(campaign.pricing),
-                       "precision": PrecisionSchema.from_dataclass(precision).model_dump(mode="json"),
-                       "market_risk": {"quantiles": list(campaign.quantiles), "batch_size": campaign.batch_size,
-                                       "scenarios": {
-                           "source": "historical", "history": levels.tolist(),
-                           "factors": factors.factors.labels(),
-                           "horizon_days": horizon}}}, "outputs": {"pnl": output}}
-    schema = RunRequestSchema.model_validate(body)
-    schema.check()
-    return schema.model_dump(mode="json")
+    return {"analytics": ["market_risk"], "outputs": {"pnl": output},
+            "config": {"market_risk": {"quantiles": list(campaign.quantiles), "batch_size": campaign.batch_size,
+                                       "scenarios": {"source": "historical", "history": levels.tolist(),
+                                                     "factors": factors.factors.labels(), "horizon_days": horizon}}}}
+
+
+#: The exposure profiles a snapshot keeps, by their names in a snapshot (`PortfolioCampaign.snapshot`)
+#: and in a result's `ExposureProfileSchema`.
+PROFILES = {"EPE": "epe", "ENE": "ene", "EE_B": "ee_b", "EEE_B": "eee_b", "EPE_B": "epe_b", "EEPE_B": "eepe_b"}
 
 
 def snapshot(document, pnl):
+    """A result's numerical outputs by name: a market-risk result's P&L (`pnl`, the array it
+    carries by reference or inline) and VaR/ES, or an exposure result's profiles, the netting
+    set's and each trade's."""
     import numpy as np
+
+    if "exposure" in document["analytics"]:
+        scopes = [("netting_set", document["exposure"]["netting_set"])] + [
+            (f"trades/{t['trade_id']}", t["exposure"]) for t in document["trades"]]
+        out = {}
+        for scope, profile in scopes:
+            out.update({f"{scope}/{name}": np.asarray(profile[key], dtype=np.float64) for name, key in PROFILES.items()})
+            out.update({f"{scope}/{name}": np.asarray(values, dtype=np.float64) for name, values in profile["pfe"].items()})
+        if any(not np.all(np.isfinite(v)) for v in out.values()):
+            raise ValueError("non-finite numerical output")
+        return out
 
     risk = document["market_risk"]
     ids = [t["trade_id"] for t in risk["trades"]]
@@ -129,14 +167,16 @@ def timed_request(client, body, timeout):
     if status["status"] != "done":
         raise RuntimeError(f"API job {run_id} {status['status']}: {status.get('error')}")
     document = status["result"]
-    array = document["market_risk"]["pnl"]
 
     def fetch(url):
         response = client.get(url, timeout=remaining())
         response.raise_for_status()
         return response.content
 
-    pnl = read_array(array, fetch) if array["form"] == "artifact" else np.asarray(array["values"], dtype=np.float64)
+    pnl = None
+    if "market_risk" in document["analytics"]:
+        array = document["market_risk"]["pnl"]
+        pnl = read_array(array, fetch) if array["form"] == "artifact" else np.asarray(array["values"], dtype=np.float64)
     elapsed = time.perf_counter() - start
     # Snapshot persistence and accuracy checks are outside the API stopwatch.
     return elapsed, run_id, document, pnl
@@ -215,11 +255,13 @@ def worker(point, directory):
     # its separate engine worker. Settings are set before importing engine/JAX.
     os.environ["JAX_PLATFORMS"] = "cpu"
     from benchmarks.comparison import BACKENDS
-    from engine.api.worker import deterministic_kernels_environment, gemm_environment
+    from engine.api.worker import cpu_devices_environment, deterministic_kernels_environment, gemm_environment
     from engine.api.job_queue import JobQueue
     from tests.support.precision_campaigns import COMPARISON_CAMPAIGNS
 
-    campaign = dataclasses.replace(COMPARISON_CAMPAIGNS[point["campaign"]](), batch_size=point["batch_size"])
+    campaign = COMPARISON_CAMPAIGNS[point["campaign"]]()
+    if campaign.kind == "market_risk":
+        campaign = dataclasses.replace(campaign, batch_size=point["batch_size"])
     label = "float64" if point["implementation"] == "ore" else point["label"]
     bodies = {str(seed): request_body(campaign, point["paths"], seed, label, point["output"])
               for seed in point["seeds"]}
@@ -233,6 +275,8 @@ def worker(point, directory):
     for name in ("JAX_RISK_PROFILE_DIR", "JAX_RISK_PROFILE_PHASE", "JAX_DEFAULT_DEVICE"):
         env.pop(name, None)
     engine_env = dict(env, JAX_PLATFORMS=BACKENDS[point["backend"]])
+    if point["backend"] == "cpu" and point["implementation"] == "jax":
+        engine_env.update(cpu_devices_environment(point["cpu_devices"], engine_env))
     engine_env.update(deterministic_kernels_environment(engine_env))
     if point["backend"] == "gpu" and point["gemm"] != "auto":
         engine_env.update(gemm_environment(point["gemm"], engine_env))
@@ -273,16 +317,12 @@ def worker(point, directory):
                 plan += [(seed, "repeat") for seed in point["seeds"] for _ in range(point["repeats"])]
                 for index, (seed, phase) in enumerate(plan):
                     elapsed, run_id, document, pnl = timed_request(client, bodies[str(seed)], point["timeout"])
-                    risk = document["market_risk"]
-                    precision = risk.get("precision")
+                    precision = document[document["analytics"][0]].get("precision")
                     if point["implementation"] == "jax" and (precision is None or precision["backend"] != point["backend"]):
                         raise ValueError("result did not execute on the requested backend")
                     if point["implementation"] == "ore" and document.get("benchmark_implementation") != "ore":
                         raise ValueError("result did not execute with ORE")
-                    values = snapshot(document, pnl)
-                    history = np.asarray(bodies[str(seed)]["config"]["market_risk"]["scenarios"]["history"])
-                    horizon = campaign.horizon_days
-                    values["inputs/shifts"] = history[horizon:] - history[:-horizon]
+                    values = {**snapshot(document, pnl), **inputs(campaign, bodies[str(seed)])}
                     filename = f"sample-{index}.npz"
                     np.savez_compressed(directory / filename, **values)
                     job = queue.get(run_id)
@@ -302,8 +342,26 @@ def worker(point, directory):
     return 0
 
 
+def inputs(campaign, body):
+    """What both engines' outputs of one request are drawn from (a snapshot's `inputs/`): a
+    market-risk workload's shifts, or an exposure workload's seed, paths and dates (both engines
+    draw their own paths from them: X-1)."""
+    import numpy as np
+    import ORE
+
+    if campaign.kind == "market_risk":
+        history = np.asarray(body["config"]["market_risk"]["scenarios"]["history"])
+        horizon = campaign.horizon_days
+        return {"inputs/shifts": history[horizon:] - history[:-horizon]}
+    simulation = body["config"]["simulation"]
+    return {"inputs/simulation": np.asarray([simulation["seed"], simulation["samples"],
+                                             *(ORE.DateParser.parseISO(d).serialNumber() for d in simulation["dates"])],
+                                            dtype=np.int64)}
+
+
 def collect(args):
     from benchmarks.comparison import ORE, unsupported
+    from tests.support.precision_campaigns import COMPARISON_CAMPAIGNS
 
     directory = args.out.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -311,19 +369,20 @@ def collect(args):
         raise ValueError(f"output directory must be empty: {directory}")
     requests = []
     for campaign in args.workloads:
+        kind = COMPARISON_CAMPAIGNS[campaign]().kind
         for count in sorted(args.paths):
             for backend in args.backends:
                 if backend == ORE:
-                    requests.append({"campaign": campaign, "backend": "cpu", "implementation": "ore",
+                    requests.append({"campaign": campaign, "kind": kind, "backend": "cpu", "implementation": "ore",
                                      "label": "ore:float64", "paths": count, "directory": f"{campaign}/ore/{count}"})
                     continue
-                requests += [{"campaign": campaign, "backend": backend, "implementation": "jax", "label": name,
-                              "paths": count, "directory": f"{campaign}/{backend}/{name}/{count}"}
+                requests += [{"campaign": campaign, "kind": kind, "backend": backend, "implementation": "jax",
+                              "label": name, "paths": count, "directory": f"{campaign}/{backend}/{name}/{count}"}
                              for name in args.formats]
     for point in requests:
         point.update(seeds=args.seeds, repeats=args.repeats, output=args.output, timeout=args.timeout,
                      gemm=args.gemm, expected_gpu=args.expected_gpu, batch_size=args.batch_size,
-                     ore_threads=args.ore_threads)
+                     ore_threads=args.ore_threads, cpu_devices=args.cpu_devices)
     atomic_json(directory / "manifest.json", {"schema_version": 2, "transport": "api", "requests": requests})
     for point in requests:
         destination = directory / point["directory"]
@@ -389,7 +448,8 @@ def compare(reference, candidate, rtol, atol):
         left, right = a[seed], b[seed]
         for body in (left, right):
             body["config"].pop("precision")
-            body["config"]["market_risk"].pop("batch_size")
+            if body["config"].get("market_risk"):
+                body["config"]["market_risk"].pop("batch_size")
         if left != right:
             raise ValueError("API workloads differ")
     refs = {s["seed"]: s for s in reference["samples"] if s["phase"] == "repeat"}
@@ -406,8 +466,14 @@ def compare(reference, candidate, rtol, atol):
 
 
 def risk_figures(names):
-    """The portfolio's VaR and ES among a snapshot's names."""
-    return [n for n in names if n.startswith(("portfolio/VaR_", "portfolio/ES_"))]
+    """The headline figures among a snapshot's names: the portfolio's VaR and ES, or the netting
+    set's exposure profiles."""
+    return [n for n in names if n.startswith(("portfolio/VaR_", "portfolio/ES_", "netting_set/"))]
+
+
+def detail_figures(names):
+    """The figures behind them: the portfolio's P&L per scenario, or every trade's profiles."""
+    return [n for n in names if n == "portfolio/PnL" or n.startswith("trades/")]
 
 
 def basel(pairs):
@@ -441,9 +507,11 @@ def basel(pairs):
 
 
 def accuracy_against(reference, point, rtol, atol):
-    """One point's accuracy against ORE: the errors of every output, the largest of the VaR and ES
-    and of the portfolio P&L relative to the figure, whether every output matches within the
-    tolerance (what a float64 run must do) and Basel's standard (what a lower precision is read by)."""
+    """One point's accuracy against its reference on the same inputs (`compare`): the errors of
+    every output, the largest of the headline figures (`risk_figures`) and of those behind them
+    (`detail_figures`) relative to the figure, whether every output matches within the tolerance
+    (what a float64 run must do against ORE's market risk) and, for market risk, Basel's standard
+    (what a lower precision is read by)."""
     checks = compare(reference, point, rtol, atol)
     errors = [errors for errors, _, _ in checks]
 
@@ -453,13 +521,37 @@ def accuracy_against(reference, point, rtol, atol):
 
     by_seed = {sample["seed"]: pair for sample, (_, *pair) in zip(point["samples"], checks)}
     finite = all("max_absolute_error" in row for e in errors for row in e.values())
-    return {"checks": errors, "risk_error": largest(risk_figures(errors[0])), "pnl_error": largest(["portfolio/PnL"]),
+    return {"checks": errors, "risk_error": largest(risk_figures(errors[0])),
+            "pnl_error": largest(detail_figures(errors[0])),
             "accuracy": "PASS" if all(row["status"] == "PASS" for e in errors for row in e.values()) else "FAIL",
-            "basel": basel(list(by_seed.values())) if finite else None}
+            "basel": basel(list(by_seed.values())) if finite and point["kind"] == "market_risk" else None}
+
+
+def ore_difference(reference, point):
+    """An exposure point's largest netting-set EPE difference from ORE's over the seeds, as a share
+    of ORE's largest EPE: both engines draw their own paths (X-1), so a sampling difference, which
+    shrinks as the paths grow, not an accuracy (the engine's float64 row is the reference of that)."""
+    import numpy as np
+
+    refs = {s["seed"]: s for s in reference["samples"] if s["phase"] == "repeat"}
+    worst = 0.0
+    for sample in point["samples"]:
+        with np.load(Path(reference["root"]) / refs[sample["seed"]]["snapshot"]) as a, \
+                np.load(Path(point["root"]) / sample["snapshot"]) as b:
+            ore, ours = a["netting_set/EPE"], b["netting_set/EPE"]
+            worst = max(worst, float(np.max(np.abs(ours - ore)) / np.max(np.abs(ore))))
+    return worst
 
 
 def write_report(directory, points, rtol, atol):
-    references = {(p["campaign"], p["paths"]): p for p in points if p["implementation"] == "ore" and p["status"] == "ok"}
+    """`comparison.json` and `report.md` of the collection. A market-risk point's accuracy is read
+    against ORE's result on the same scenarios. An exposure point's is read against the engine's own
+    float64 CPU run on the same paths, ORE drawing paths of its own (X-1): beside it the largest
+    netting-set EPE difference from ORE (`ore_difference`)."""
+    ore_rows = {(p["campaign"], p["paths"]): p for p in points if p["implementation"] == "ore" and p["status"] == "ok"}
+    float64_rows = {(p["campaign"], p["paths"]): p for p in points
+                    if p["implementation"] == "jax" and p["backend"] == "cpu" and p["label"] == "float64"
+                    and p["status"] == "ok"}
     rows = []
     for point in points:
         row = {k: point[k] for k in ("campaign", "implementation", "backend", "label", "paths", "status")}
@@ -480,30 +572,41 @@ def write_report(directory, points, rtol, atol):
                            repeat_min_seconds=min(warm), repeat_max_seconds=max(warm),
                            warm_compiles=sum(s["compiles"] or 0 for s in samples if s["phase"] == "repeat"),
                            products=samples[-1].get("products") or {})
-                reference = references.get((point["campaign"], point["paths"]))
-                if reference is not None:
-                    try:
+                key = (point["campaign"], point["paths"])
+                ore = ore_rows.get(key)
+                reference = ore if point["kind"] == "market_risk" else float64_rows.get(key)
+                try:
+                    if reference is point:
+                        row["accuracy"] = "reference"
+                    elif point["implementation"] == "ore":
+                        row["accuracy"] = "own paths (X-1)"
+                    elif reference is not None:
                         row.update(accuracy_against(reference, point, rtol, atol))
-                        ore_times = [s["seconds"] for s in reference["samples"] if s["phase"] == "repeat"]
+                    if ore is not None:
+                        ore_times = [s["seconds"] for s in ore["samples"] if s["phase"] == "repeat"]
                         row["ore_speedup"] = statistics.median(ore_times) / row["repeat_median_seconds"]
-                    except (ValueError, KeyError, OSError, zipfile.BadZipFile, EOFError) as exc:
-                        row["reason"] = str(exc)
+                        if point["kind"] == "exposure":
+                            row["ore_difference"] = ore_difference(ore, point)
+                except (ValueError, KeyError, OSError, zipfile.BadZipFile, EOFError) as exc:
+                    row["reason"] = str(exc)
         rows.append(row)
     data = {"schema_version": 2, "transport": "api", "tolerances": {"rtol": rtol, "atol": atol},
             "points": points, "comparisons": rows}
     atomic_json(directory / "comparison.json", data)
     lines = ["# API comparison: ORE and JAX", "",
              "Client wall time from POST /runs through completed numerical results, including P&L artifact downloads.",
+             "Exposure workloads: the exposure analytic through the same API, ORE's EXPOSURE and PFE analytics on its own Sobol paths (X-1), the engine's cube not returned (ORE writes none either).",
              "Both use the production HTTP API and durable queue. ORE uses a benchmark-only CPU worker and RiskStatistics on its trade P&L. Each scenario is valued once; ORE uses disjoint batches of at most 4096 scenarios to fit its historical calendar, with all batch setup inside the timer.",
              "Service/hardware discovery and common synthetic-history preparation are outside the timer. The engine's first job includes lazy initialization and compilation; repeats are new jobs on the same worker. ORE compiles nothing and has no first job.",
              "Synthetic histories express the existing campaign's Sobol shocks; these are not observed market histories. JAX also computes its usual uncertainty diagnostics; the ORE adapter returns VaR/ES without those diagnostics.",
              "ORE runs on a CPU, its trades split over the threads shown. Every other row but float64 is float32 throughout, pricing's matrix products in the named format, which the device ran natively or emulated as shown.", "",
              "Speedup = median ORE API time / median candidate API time at the same scenario count, shown whatever the accuracy beside it. It is not an equal-accuracy or ORE GPU comparison.",
-             "VaR/ES error and P&L error: the largest over seeds, figures and scenarios, as a share of the figure's largest ORE value.",
-             f"Matches ORE: every output within rtol {rtol:g}, atol {atol:g}; a float64 run must.",
+             "Headline and detail errors: the largest over seeds, figures and entries, as a share of the figure's largest reference value. Market risk: VaR/ES and the portfolio P&L against ORE on the same scenarios. Exposure: the netting set's profiles and every trade's against the engine's float64 CPU run on the same paths.",
+             "EPE vs ORE (exposure): the largest netting-set EPE difference from ORE's, as a share of ORE's largest EPE; both draw their own paths, so a sampling difference that shrinks with the paths.",
+             f"Matches: every output within rtol {rtol:g}, atol {atol:g} of the reference; a float64 market-risk run must match ORE.",
              "Basel (decision A-11): the P&L attribution test green against ORE at every seed, and the VaR/ES errors at most 1% of the figures' sampling error. The second needs three seeds.", "",
-             "| Workload | Implementation / device / format | Threads or products | Scenarios | Status | First job s | Repeat median s | ORE speedup | VaR/ES error | P&L error | Matches ORE | Basel |",
-             "|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---|"]
+             "| Workload | Implementation / device / format | Threads or products | Scenarios or paths | Status | First job s | Repeat median s | ORE speedup | Headline error | Detail error | EPE vs ORE | Matches | Basel |",
+             "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|---|"]
     for row in rows:
         def number(key, form=".4f"):
             value = row.get(key)
@@ -515,7 +618,7 @@ def write_report(directory, points, rtol, atol):
             + (f"{standard['error_share']:.2%} of sampling error: {'PASS' if standard['passes'] else 'FAIL'}"
                if standard["error_share"] is not None else "sampling error not measured"))
         products = f"{row['ore_threads']} threads" if row["implementation"] == "ore" else ", ".join(sorted({f"{k} {v}" for k, v in (row.get("products") or {}).items()})) or "—"
-        lines.append(f"| {row['campaign']} | {row['implementation']} / {row['backend']} / {row['label']} | {products} | {row['paths']} | {row['status']} | {number('first_seconds')} | {number('repeat_median_seconds')} | {number('ore_speedup')} | {number('risk_error', '.2e')} | {number('pnl_error', '.2e')} | {row['accuracy']} | {label} |")
+        lines.append(f"| {row['campaign']} | {row['implementation']} / {row['backend']} / {row['label']} | {products} | {row['paths']} | {row['status']} | {number('first_seconds')} | {number('repeat_median_seconds')} | {number('ore_speedup')} | {number('risk_error', '.2e')} | {number('pnl_error', '.2e')} | {number('ore_difference', '.2e')} | {row['accuracy']} | {label} |")
         if row.get("reason"):
             lines += ["", f"{row['campaign']} / {row['implementation']} / {row['label']}: {row['reason']}", ""]
     lines += ["", "Raw request timings, job ids, compilation counts, hardware/library metadata, numerical checks and snapshot paths: [comparison.json](comparison.json).", ""]

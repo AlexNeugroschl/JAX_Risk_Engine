@@ -157,6 +157,29 @@ def ore_xva_run(market: Market, trades: Sequence, simulation: CamConfig, pricing
     """ORE's exposure simulation of `trades` on `market` under `simulation` and `pricing` (see
     the module docstring). Raises `RuntimeError` with ORE's messages if a trade or the model
     fails to build."""
+    run, parameters = _exposure_inputs(market, trades, simulation, pricing, pfe_quantile)
+    parameters.setWriteScenarios(True)
+    parameters.setWriteCube(True)
+    return _read(run.run("scenario"), market.asof, simulation, [t.trade_id for t in trades])
+
+
+def ore_exposure_profiles(market: Market, trades: Sequence, simulation: CamConfig,
+                          pricing: PricingConfig = PricingConfig(), pfe_quantile: float = 0.95,
+                          threads: int = 1) -> Dict[str, Dict[str, np.ndarray]]:
+    """ORE's exposure reports alone (`OreXvaRun.exposure`) of the run `ore_xva_run` makes, its
+    trades split over `threads` of ORE's own, writing no scenario dump or cube: what a timed
+    baseline needs (`benchmarks.api_worker`)."""
+    run, parameters = _exposure_inputs(market, trades, simulation, pricing, pfe_quantile)
+    parameters.setThreads(threads)
+    app = run.run(f"exposure_nettingset_{NETTING_SET}")
+    exposure = {i: _profile(app, f"exposure_trade_{i}") for i in (t.trade_id for t in trades)}
+    exposure[NETTING_SET_PROFILE] = _profile(app, f"exposure_nettingset_{NETTING_SET}")
+    return exposure
+
+
+def _exposure_inputs(market: Market, trades: Sequence, simulation: CamConfig, pricing: PricingConfig,
+                     pfe_quantile: float):
+    """The inputs of ORE's `EXPOSURE` and `PFE` analytics, every report but the dumps."""
     _require_supported(simulation)
     lgm = simulation.ir[CCY]
     run = portfolio_inputs(market, trades, pricing, "the XVA oracle", lgm.swap_index.index_tenor_months,
@@ -174,12 +197,10 @@ def ore_xva_run(market: Market, trades: Sequence, simulation: CamConfig, pricing
     parameters.setExposureProfiles(True)
     parameters.setExposureProfilesByTrade(True)
     parameters.setPfeQuantile(pfe_quantile)
-    parameters.setWriteScenarios(True)
-    parameters.setWriteCube(True)
     parameters.setXvaUseDoublePrecisionCubes(True)
     parameters.insertAnalytic("EXPOSURE")
     parameters.insertAnalytic("PFE")
-    return _read(run.run("scenario"), market.asof, simulation, [t.trade_id for t in trades])
+    return run, parameters
 
 
 def _read(app, asof: ORE.Date, simulation: CamConfig, trade_ids) -> OreXvaRun:

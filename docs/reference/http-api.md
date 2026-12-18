@@ -499,8 +499,13 @@ layout of such a format: with `"block"` a block of 32 paths whose values sit clo
 against their level (one sign, the farthest at most three times the nearest) is kept as its
 deviations from its midpoint, beside its scale, so it keeps its spread (I-75, 2026-10-09); `"none"` stores the
 values themselves. `paired_fraction` (in [0, 1], 0 by default; outside it a
-`422`) is the share of paths also run at float64, whose estimates the result's precision
-reports carry (2026-10-02). Unknown fields are refused.
+`422`) is the share of paths also run at `reference_format`, whose estimates the result's precision
+reports carry (2026-10-02). `tail_fraction` (in [0, 1], 0 by default) is market risk's share of
+its worst scenarios revalued again at `reference_format`, whose P&L replaces the run's, so its VaR
+and ES are the reference's; the report's `tail` says what was repriced and whether it held the
+tail, and a share too small for the figures' tail is a `400` (decision A-28). `reference_format`
+(`"float64"`, the default, or `"float32"`) is the format of both: float32 lets a run that names no
+float64 anywhere, as a TPU's must, pair or reprice too. Unknown fields are refused.
 
 In market risk the `simulation` stage stores the shifts (its `storage` and `accumulate`
 formats) and each trade's pricing stage its revaluation and P&L; there is no `market` stage
@@ -651,7 +656,10 @@ filled in), `trades`, `realized` (the format of every stored array), `products`,
 `backend`, `jax_version`, `paths`, `paired_paths`, `figures` (each with `"kind": "mean"` or
 `"quantile"`; NaN as `null`), `replicates`, `uncertainty_method`, `interval`, and with a stage's
 `product.diagnostics: "counts"` its `product_ranges` ([range
-diagnostics](numerical-experiments.md#range-diagnostics)). See [The Portfolio Entry
+diagnostics](numerical-experiments.md#range-diagnostics)), and with `tail_fraction` in market risk
+its `tail` (`scenarios`, `largest_change`, `margin`, `null` when every scenario was repriced, and
+`covered`). A quantile figure's `paired_reference` is its value on the paired scenarios at
+`reference_format` (`paired_float64` until 2026-12-17). See [The Portfolio Entry
 Point](portfolio-entrypoint.md#precision).
 
 ## Example: a Python `requests` session

@@ -28,7 +28,8 @@ from engine.pricing.cube import value_portfolio
 from engine.pricing.legs import Deviations, path_fixings
 from engine.pricing import lgm_grid
 from engine.pricing.lgm_grid import (
-    _basis, _Coefficients, _hagan_quadrature_weights, _quadrature_nodes, _rollback_operator, grid_value,
+    _basis, _Coefficients, _hagan_quadrature_weights, _interpolated_rollback, _quadrature_nodes, _rollback_operator,
+    grid_value,
     induction_rows, one_shape, option_values, path_blocks, working_bytes_per_path,
 )
 from tests.support import portfolio as shared
@@ -88,6 +89,28 @@ class TestRollbackOperator:
         f = jnp.sin(40.0 * x_from)
         operator = _rollback_operator(jnp.asarray(0.01), x_to, jnp.asarray(0.0), y, w)
         np.testing.assert_allclose(np.asarray(operator @ f), np.asarray(jnp.interp(x_to, x_from, f)), atol=1e-15)
+
+    @pytest.mark.parametrize("std_ratio", [0.0, 0.3, 0.9, 3.0])
+    def test_without_the_operator_the_rollback_has_its_numbers(self, std_ratio):
+        """`_interpolated_rollback`, which rolls back what nothing shares (the level, a lone path)
+        without building the operator: `R @ f` to rounding, for columns of any leading shape,
+        each in its own format (a float32 path beside a float64 level), off the grid's ends and
+        without variance."""
+        n_per_std, std_devs, mx = 8, 3.0, 24
+        y, w = jnp.asarray(_quadrature_nodes(n_per_std, std_devs)), jnp.asarray(_hagan_quadrature_weights(n_per_std,
+                                                                                                          std_devs))
+        dx_from, dx_to = 0.0125, 0.009
+        nodes = jnp.arange(-mx, mx + 1, dtype=jnp.float64)
+        x_from, x_to = dx_from * nodes, dx_to * nodes
+        std = jnp.asarray(std_ratio * dx_from * n_per_std)
+        operator = _rollback_operator(jnp.asarray(dx_from), x_to, std, y, w)
+        level = jnp.stack([jnp.exp(3.0 * x_from) - 1.0, jax.random.normal(jax.random.key(1), x_from.shape)])
+        path = jax.random.normal(jax.random.key(2), (1, 3, x_from.shape[0]), dtype=jnp.float32)
+        rolled_level, rolled_path = _interpolated_rollback([level, path], jnp.asarray(dx_from), x_to, std, y, w)
+        assert rolled_level.dtype == jnp.float64 and rolled_path.dtype == jnp.float32
+        np.testing.assert_allclose(np.asarray(rolled_level), np.asarray(level @ operator.T), rtol=0, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(rolled_path, np.float64),
+                                   np.asarray(path.astype(jnp.float64) @ operator.T), rtol=0, atol=2e-6)
 
 
 class TestCashflowBasis:
@@ -150,13 +173,33 @@ class TestDifferenceForm:
             assert float(add_level(level, moved[s])) == pytest.approx(expected, rel=1e-12, abs=1e-12 * abs(level))
 
     @pytest.mark.parametrize("name", OPTIONS)
-    def test_a_scenario_that_moves_nothing_moves_the_value_by_exactly_nothing(self, name):
+    def test_a_lone_path_is_valued_as_among_others(self, name):
+        """A lone path on a model of its own (each market-risk scenario of a recalibrated option,
+        `own_model`) rolls back by interpolation, several paths by their shared operator
+        (`_interpolated_rollback`): the same values to rounding."""
         swap = _today(name)
         k = swap.curve.pillar_rates.shape[0]
-        zeros = Deviations(jnp.zeros((3, k)), jnp.zeros((3, k)), jnp.zeros((3, len(swap.float_pay_times))))
+        shifts = 0.004 * jax.random.normal(jax.random.key(3), (2, 5, k))
+        fixings = jnp.zeros((5, len(swap.float_pay_times)))
+        level, moved = option_values(swap, None, Deviations(shifts[0], shifts[1], fixings))
+        scale = abs(float(level))
+        for s in range(5):
+            alone_level, alone = option_values(swap, None, Deviations(shifts[0, s:s + 1], shifts[1, s:s + 1],
+                                                                      fixings[s:s + 1]), own_model=True)
+            assert float(alone_level) == pytest.approx(float(level), rel=1e-13)
+            assert float(alone[0]) == pytest.approx(float(moved[s]), rel=1e-10, abs=1e-12 * scale)
+        with pytest.raises(ValueError, match="a model of its own values one path; got 5"):
+            option_values(swap, None, Deviations(shifts[0], shifts[1], fixings), own_model=True)
+
+    @pytest.mark.parametrize("paths", [1, 3])
+    @pytest.mark.parametrize("name", OPTIONS)
+    def test_a_scenario_that_moves_nothing_moves_the_value_by_exactly_nothing(self, name, paths):
+        swap = _today(name)
+        k = swap.curve.pillar_rates.shape[0]
+        zeros = Deviations(jnp.zeros((paths, k)), jnp.zeros((paths, k)), jnp.zeros((paths, len(swap.float_pay_times))))
         for arithmetic in (Arithmetic(), Arithmetic.compensated("float8_e4m3fn", "float32", execution="allow_emulation")):
             deviations = jax.tree_util.tree_map(lambda a: a.astype(arithmetic.dtype), zeros)
-            _, moved = option_values(swap, None, deviations, arithmetic)
+            _, moved = option_values(swap, None, deviations, arithmetic, own_model=paths == 1)
             np.testing.assert_array_equal(np.asarray(moved), 0.0)
 
     @pytest.mark.parametrize("name", OPTIONS)

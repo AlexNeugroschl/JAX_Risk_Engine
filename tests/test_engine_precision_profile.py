@@ -247,7 +247,7 @@ def test_fp32_profile_allows_tpu_but_never_downgrades_fp64():
     assert Precision(profile="float32").validate_execution(device=tpu) is tpu
     with pytest.raises(ValueError, match="float64 is unsupported on TPU"):
         Precision().validate_execution(device=tpu)
-    with pytest.raises(ValueError, match="paired_reference=float64"):
+    with pytest.raises(ValueError, match="reference_format=float64"):
         Precision(profile="float32", paired_fraction=0.5).validate_execution(device=tpu)
     # Unused FP64 declarations must not block an explicitly FP32 calibration-only job.
     from engine.precision import InternalPrecision

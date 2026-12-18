@@ -470,6 +470,13 @@ and the cross-asset model's calibration (`calibration`): name them in `analytics
 /runs/<run_id>/cancel` cancels a run. See [HTTP API](../reference/http-api.md) for the full
 endpoint reference, request/response schemas, and the async pattern's reasoning.
 
+**On a CPU-only host**, split the CPU into several devices, so each job's scenarios and paths are
+split across its cores as across an accelerator's: XLA runs one program on a few cores. Start the
+API with `XLA_FLAGS=--xla_force_host_platform_device_count=8` (the worker it spawns inherits it),
+or an external worker with `jax-risk-worker --cpu-devices 8`. A recalibrated American's 128
+scenarios took 6.8 s on one device and 3.4 s on 8 of a 24-thread CPU. Use a power of two: a count
+that does not divide a run's paths or scenarios leaves devices idle, and the run warns.
+
 ## Pricing a portfolio from Python
 
 A run takes today's market, the trades, and the run configuration. Each trade names its id,
@@ -718,7 +725,10 @@ are also explicit options; see [Selecting numerical experiments](../reference/nu
 FP8
 compute still leaves a bias of its own rounding (I-98): pair
 such a run with float64 paths (`paired_fraction`, say 0.02), whose two-level estimate corrects
-the means. How
+the means; `reference_format: "float32"` pairs it with float32 paths instead, where float64 is not
+wanted (a TPU). Market risk can instead reprice its VaR/ES tail at the reference format
+(`tail_fraction`, say 0.05): the worst scenarios are revalued again, so the VaR and ES are the
+reference's, and the result checks that the repriced scenarios held the tail. How
 much each format costs in accuracy, per stage, figure and path count, is measured, not assumed:
 the precision harness's measurements are in
 [compliance/precision-measurements/](../../compliance/precision-measurements/), and judged

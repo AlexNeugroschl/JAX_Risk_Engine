@@ -119,7 +119,8 @@ def test_clock_includes_submit_polls_and_artifact_fetch(monkeypatch):
             polls.append(1)
             if len(polls) == 1:
                 return httpx.Response(200, json={"status": "running"})
-            return httpx.Response(200, json={"status": "done", "result": {"market_risk": {"pnl": reference}}})
+            return httpx.Response(200, json={"status": "done", "result": {"analytics": ["market_risk"],
+                                                                       "market_risk": {"pnl": reference}}})
         return httpx.Response(200, content=chunks[int(request.url.path.rsplit("/", 1)[1])])
 
     monkeypatch.setattr("benchmarks.api_comparison.time.perf_counter", lambda: clock[0])
@@ -151,7 +152,8 @@ def saved_point(root, implementation="ore", shift=0.):
     samples = [{"seed": 1, "phase": phase, "seconds": 2. if implementation == "ore" else 1.,
                 "run_id": f"{implementation}-{phase}", "snapshot": "sample.npz", "compiles": 0}
                for phase in (("repeat",) if implementation == "ore" else ("first", "repeat"))]
-    return {"campaign": "comparison_single", "implementation": implementation, "backend": "cpu", "paths": 128,
+    return {"campaign": "comparison_single", "kind": "market_risk", "implementation": implementation, "backend": "cpu",
+            "paths": 128,
             "label": "ore:float64" if implementation == "ore" else "float64", "status": "ok", "root": str(root),
             "seeds": [1], "repeats": 1, "output": "inline", "samples": samples,
             "environment": {"environment": {"engine": "same", "tool_digest": "same", "versions": {ORE_PACKAGE: "1.8"}}}}
@@ -239,6 +241,73 @@ def test_financial_settings_and_output_modes_must_match(tmp_path):
         compare(ore, jax, 1e-4, 1e-8)
 
 
+def _small_exposure():
+    """The `american_exposure` workload on three of its Americans and its first three dates."""
+    from tests.support.precision_campaigns import american_exposure
+
+    campaign = american_exposure()
+    trades = tuple(sorted(campaign.trades, key=lambda t: t.maturity_date)[:3])
+    return dataclasses.replace(campaign, trades=trades,
+                               simulation=dataclasses.replace(campaign.simulation, dates=campaign.simulation.dates[:3]))
+
+
+def test_an_exposure_request_is_the_campaigns_simulation():
+    """The exposure workload's request: its models, dates, paths and seed, no cube returned."""
+    campaign = _small_exposure()
+    body = request_body(campaign, 128, 5, "float32", "artifact")
+    request = RunRequestSchema.model_validate(body).check()
+    assert request.analytics == ("exposure",) and not request.include_npv_cube
+    assert request.portfolio == campaign.trades and request.config.pricing == campaign.pricing
+    assert request.config.cam() == campaign.scenarios(128, 5)
+    assert request.config.precision == next(c.precision for c in campaign.cases if c.label == "float32")
+
+
+def exposure_point(root, implementation, label, epe):
+    """A saved exposure point whose netting set's EPE is `epe` (every other profile 0)."""
+    from demos.benchmark_reporting import atomic_json
+
+    point = saved_point(root, implementation)
+    body = request_body(_small_exposure(), 128, 1, "float64", "inline")
+    atomic_json(root / "requests.json", {"1": body})
+    np.savez(root / "sample.npz", **{"inputs/simulation": np.arange(5), "netting_set/EPE": np.asarray(epe, float),
+                                     "netting_set/PFE_95": np.ones(3)})
+    return {**point, "campaign": "american_exposure", "kind": "exposure", "label": label}
+
+
+def test_exposure_accuracy_is_read_against_the_engines_float64_run_and_ore_beside_it(tmp_path):
+    """Both engines draw their own paths (X-1): a low precision's error is against the float64 run
+    on the same paths, and ORE's EPE is a sampling difference, shown beside it, not a pass or fail."""
+    ore = exposure_point(tmp_path / "ore", "ore", "ore:float64", [1., 2., 4.])
+    exact = exposure_point(tmp_path / "f64", "jax", "float64", [1., 2.1, 4.])
+    low = exposure_point(tmp_path / "f32", "jax", "float32", [1., 2.1, 4.04])
+    rows = write_report(tmp_path, [ore, exact, low], 1e-4, 1e-8)["comparisons"]
+    assert [r["accuracy"] for r in rows] == ["own paths (X-1)", "reference", "FAIL"]
+    assert rows[2]["risk_error"] == pytest.approx(0.01) and rows[2]["basel"] is None
+    assert rows[1]["ore_difference"] == pytest.approx(0.025) and rows[2]["ore_difference"] == pytest.approx(0.025)
+    assert rows[2]["ore_speedup"] == 2.
+
+
+@pytest.mark.slow
+def test_ores_exposure_document_carries_its_reports_under_the_results_names():
+    """The ORE worker's exposure job: ORE's netting-set and trade reports (`ore_exposure_profiles`)
+    under the result's profile names, which the snapshot reads as it reads the engine's."""
+    from benchmarks.api_comparison import PROFILES, snapshot
+    from benchmarks.api_worker import ore_exposure_document
+    from tests.support.ore_xva_oracle import NETTING_SET_PROFILE, ore_exposure_profiles
+
+    campaign = _small_exposure()
+    schema = RunRequestSchema.model_validate(request_body(campaign, 32, 1, "float64", "inline"))
+    document = ore_exposure_document(schema, threads=2)
+    reports = ore_exposure_profiles(campaign.market, campaign.trades, campaign.scenarios(32, 1), campaign.pricing,
+                                    0.95)
+    values = snapshot(document, None)
+    for scope, key in [("netting_set", NETTING_SET_PROFILE)] + [(f"trades/{t.trade_id}", t.trade_id)
+                                                               for t in campaign.trades]:
+        np.testing.assert_array_equal(values[f"{scope}/EPE"], reports[key]["EPE"])
+        np.testing.assert_array_equal(values[f"{scope}/PFE_95"], reports[key]["PFE"])
+        assert {f"{scope}/{name}" for name in PROFILES} <= set(values)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("workload", ["comparison_single", "comparison_portfolio"])
 def test_real_http_ore_and_jax_comparison(tmp_path, workload):
@@ -249,7 +318,8 @@ def test_real_http_ore_and_jax_comparison(tmp_path, workload):
                  "float32", "--workloads", workload, "--repeats", "1", "--timeout", "180"]) == 0
     report = json.loads((tmp_path / "comparison.json").read_text())
     assert report["transport"] == "api" and len(report["points"]) == 3
-    assert all(row["accuracy"] == "PASS" and row["ore_speedup"] > 0 for row in report["comparisons"])
+    assert all(row["accuracy"] == ("reference" if row["implementation"] == "ore" else "PASS") and row["ore_speedup"] > 0
+               for row in report["comparisons"])
     for point in report["points"]:
         count = 4 if point["implementation"] == "jax" else 3   # ORE has no first, compiling job
         assert len(point["samples"]) == count

@@ -129,6 +129,28 @@ def test_zero_and_nonfinite_products_cannot_silently_pass():
     assert np.isinf(normalized_error(np.full((2, 3), np.nan), zero, np.ones((2, 3))))
 
 
+@pytest.mark.parametrize("name, accumulated, fault", [
+    # The H100's cuBLAS FP8 route (October 2026): its matrix units sum FP8 products with less
+    # internal precision than float32, far inside FP8's own rounding; XLA's Triton FP8 product
+    # on an RTX 5060 is wrong (I-97).
+    ("float8_e4m3fn", 0.00021493967482988404, 0.6),
+    ("float8_e5m2", 0.00012385778109035277, 0.54),
+])
+def test_native_low_precision_is_held_to_its_own_rounding_not_float32s(name, accumulated, fault):
+    from engine.precision import format_of
+    from tests.support.precision_devices import qualification_tolerance
+    fmt = format_of(name)
+    tolerance = qualification_tolerance(fmt, "float32", "native")
+    assert tolerance == 2. ** -(fmt.mantissa_bits + 1)
+    assert accumulated <= tolerance < fault
+    # Emulated, or in float32 itself, only the order of float32's sums may differ.
+    assert qualification_tolerance(fmt, "float32", "emulated") == 32 * np.finfo(np.float32).eps
+    assert qualification_tolerance(format_of("float32"), "float32", "native") == 32 * np.finfo(np.float32).eps
+    # A product format rounds its own operands: four of its unit roundoffs (TensorFloat-32 is
+    # 4.5e-4 off on an RTX 5060).
+    assert qualification_tolerance(format_of("tensorfloat32"), "float32", "native") == 4 * 2. ** -11
+
+
 def test_fp8_cpu_emulation_has_numerical_evidence_without_native_claims(tmp_path):
     result = qualify(jax.devices("cpu")[0], ("float8_e4m3fn",), tmp_path, profile="compensated",
                      shapes=((3, 4, 2),), patterns=("wide", "zero", "cancellation"))

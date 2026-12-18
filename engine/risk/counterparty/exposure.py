@@ -28,9 +28,9 @@ The numeraire is whatever the simulation supplies: in the pipeline ORE's LGM num
 the base currency (`engine.market_simulation.scenario_market`), so E[1/N(t)] = P(0,t) and EE_B is
 exact; on the Hull-White path a discretely accrued bank account (I-45).
 
-With a paired float64 sample (`paired`: the first n paths again at float64, of a cube priced
-at reduced precision; decision A-13), EPE and ENE are the two-level estimates, means over the
-run's paths corrected by the paired paths' float64 differences (`engine.precision.estimate`),
+With a paired sample (`paired`: the first n paths again at the reference format, float64 by
+default, of a cube priced at reduced precision; decision A-13), EPE and ENE are the two-level
+estimates, means over the run's paths corrected by the paired paths' differences (`engine.precision.estimate`),
 and EE_B, EEE_B, EPE_B, EEPE_B and the Basel figures follow from the corrected EPE. PFE is the
 run's own, measured on the pair. `ExposureProfile.estimates` holds each figure's estimate.
 """
@@ -47,11 +47,11 @@ from engine.precision.estimate import MeanEstimate, QuantileEstimate, paired_qua
 from engine.precision.storage import Stored, load
 from engine.risk.market.var_es import quantile_label
 
-#: A paired float64 sample: the NPVs `[n, T]` (or the cube `[n, T, N]`) and the numeraire
-#: `[n, T]` of the first n paths, run at float64 throughout.
+#: A paired sample: the NPVs `[n, T]` (or the cube `[n, T, N]`) and the numeraire `[n, T]` of
+#: the first n paths, run at the reference format throughout (`Precision.reference_format`).
 PairedPaths = Tuple[jnp.ndarray, jnp.ndarray]
 
-#: The paired valuation retained as columns, without assembling another float64 cube.
+#: The paired valuation retained as columns, without assembling another cube.
 PairedColumns = Tuple[Sequence[Union[jax.Array, Stored]], jax.Array]
 
 #: The figures an `ExposureProfile` reports, by name: its profiles per date (`epe` is "EPE"),
@@ -119,10 +119,11 @@ def exposure_profile(
     dates / asof / maturity: the simulated dates, the as-of date and the trade's maturity, for
         ORE's time weights and Basel horizon (without them EPE_B/EEPE_B weigh by `times`, and
         there is no Basel figure).
-    paired: the paired float64 sample `(npv [n, T], numeraire [n, T])` of the first n paths
+    paired: the paired sample `(npv [n, T], numeraire [n, T])` of the first n paths
         (see the module docstring), or None.
 
-    Statistics are computed in `npv`'s dtype, the paired estimates in float64.
+    Statistics are computed in `npv`'s dtype, the paired estimates in the wider of it and the
+    paired sample's reference format (`Precision.reference_format`).
     """
     npv = jnp.asarray(npv)
     dtype = npv.dtype
@@ -252,7 +253,8 @@ def column_profiles(
     """Netting and standalone profiles directly from stored `[paths, dates]` columns.
 
     Only one trade is loaded at the selected dtype at a time. Running sums hold the
-    netting set; an optional paired sample retains FP64. Exact PFE and paired estimates use the same
+    netting set; an optional paired sample keeps its reference format (float64 unless both are
+    float32). Exact PFE and paired estimates use the same
     `exposure_profile` as cube-based callers. Each trade's work finishes before the next
     load: asynchronous dispatch cannot retain a whole cube of decoded temporaries (I-105).
     The netting addition follows trade order, so differs from a cube reduction at rounding
@@ -268,7 +270,7 @@ def column_profiles(
                 or not 0 < high_numeraire.shape[0] <= numeraire.shape[0]
                 or any(c.shape != high_numeraire.shape for c in high_columns)):
             raise ValueError("paired columns must match trades and pair the first n paths, 0 < n <= N")
-        high_numeraire = load(high_numeraire, jnp.float64)
+        high_numeraire = load(high_numeraire, jnp.promote_types(dtype, high_numeraire.dtype))
         high_total = jnp.zeros_like(high_numeraire)
 
     numeraire = load(numeraire, dtype)

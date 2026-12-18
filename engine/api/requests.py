@@ -207,8 +207,10 @@ class PrecisionSchema(_Strict):
     `trade_type`) and per trade (`by_trade`, keyed by `trade_id`); the rounding into a scaled
     storage format, its seed, and its block layout (`offset`: an offset beside each block
     scale, or none; I-75). The 32/64 shape retired on 2026-10-01 is refused, naming the
-    replacement (decision A-12). `paired_fraction`: the share of paths also run at float64, whose
-    estimates the result's `precision` report carries (decision A-13)."""
+    replacement (decision A-12). `paired_fraction`: the share of paths also run at
+    `reference_format` (float64 by default, or float32), whose estimates the result's `precision`
+    report carries (decision A-13); `tail_fraction`: market risk's share of worst scenarios
+    revalued again at `reference_format`, so its VaR and ES are the reference's (decision A-28)."""
     profile: Literal["float32", "float64"] = "float64"
     simulation: StagePrecisionSchema = Field(default_factory=StagePrecisionSchema)
     market: StagePrecisionSchema = Field(default_factory=StagePrecisionSchema)
@@ -219,6 +221,8 @@ class PrecisionSchema(_Strict):
     rounding_seed: int = Field(default=0, ge=0)
     offset: OffsetName = "block"
     paired_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
+    tail_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
+    reference_format: Literal["float64", "float32"] = "float64"
     storage_scaling: Literal["power_of_two", "none"] = "power_of_two"
     internal: InternalPrecisionSchema = Field(default_factory=InternalPrecisionSchema)
     execution: ExecutionPolicySchema = Field(default_factory=ExecutionPolicySchema, json_schema_extra={"deprecated": True},
@@ -265,6 +269,8 @@ class PrecisionSchema(_Strict):
         return _named(where, lambda: Precision(**stages, **overrides, profile=self.profile, rounding=self.rounding,
                                                rounding_seed=self.rounding_seed, offset=self.offset,
                                                paired_fraction=self.paired_fraction,
+                                               tail_fraction=self.tail_fraction,
+                                               reference_format=self.reference_format,
                                                storage_scaling=self.storage_scaling,
                                                internal=self.internal.to_dataclass(),
                                                execution=self.execution.to_dataclass()))
@@ -276,6 +282,7 @@ class PrecisionSchema(_Strict):
                    **{name: {k: stage(v) for k, v in getattr(precision, name).items()} for name in OVERRIDES},
                    rounding=precision.rounding, rounding_seed=precision.rounding_seed, offset=precision.offset,
                    paired_fraction=precision.paired_fraction,
+                   tail_fraction=precision.tail_fraction, reference_format=precision.reference_format,
                    storage_scaling=precision.storage_scaling,
                    internal=InternalPrecisionSchema(**dataclasses.asdict(precision.internal)),
                    execution=ExecutionPolicySchema(**dataclasses.asdict(precision.execution)))

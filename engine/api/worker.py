@@ -44,6 +44,12 @@ native products by default. `--gpu-gemm cublas` is an explicit compiler-route ov
 `JAX_RISK_EMULATE_PRODUCTS` explicitly emulates selected compute formats when testing a
 compiler limitation; both settings must precede tracing in a fresh process.
 
+**On a CPU host**, `--cpu-devices N` splits the CPU into N devices
+(`cpu_devices_environment`), across which each job's paths and scenarios are split, as across
+an accelerator's: XLA runs one program on a few cores, so one device leaves most of a large CPU
+idle. Off by default (one device). A worker the API spawns inherits the API's `XLA_FLAGS`, so
+`XLA_FLAGS=--xla_force_host_platform_device_count=N` there does the same.
+
 **On a pod slice** (`--distributed`, I-61): one worker on every host, all running each job at
 once, as SPMD requires (`engine.api.hosts`). Process 0 alone serves the queue and hands each
 job to the others; each phase boundary's cancel is decided by process 0 for every host, so all
@@ -109,6 +115,8 @@ COMPILATION_CACHE_DIRNAME = "xla-cache"
 #: (2026-10-06). `--xla_gpu_deterministic_ops=true` also pins autotuning, at twice the
 #: compile time; an operator who sets either flag, true or false, is not overridden.
 DETERMINISTIC_KERNELS_FLAG = "--xla_gpu_exclude_nondeterministic_ops=true"
+#: XLA's flag that splits the CPU backend into that many devices (`cpu_devices_environment`).
+CPU_DEVICES_FLAG = "--xla_force_host_platform_device_count"
 
 @dataclasses.dataclass(frozen=True)
 class JobResult:
@@ -135,6 +143,9 @@ def main(argv=None) -> None:
                              "serves the queue and every host runs each job")
     parser.add_argument("--gpu-gemm", choices=("default", "cublas"), default=None,
                         help="GPU compiler route, set before JAX starts; this does not qualify native FP8")
+    parser.add_argument("--cpu-devices", type=int, default=None,
+                        help="split the CPU into this many devices, set before JAX starts, so a job on a CPU host "
+                             "splits its paths and scenarios across its cores (cpu_devices_environment)")
     parser.add_argument("--poll-seconds", type=float, default=None,
                         help=f"idle wait between looks at the queue (default {POLL_SECONDS} s, "
                              f"{DISTRIBUTED_POLL_SECONDS} s with --distributed)")
@@ -144,6 +155,7 @@ def main(argv=None) -> None:
     # Before JAX is imported (`serve` imports it after taking the lock), which reads these.
     os.environ.update(compilation_cache_environment(args.queue, os.environ))
     os.environ.update(gemm_environment(args.gpu_gemm, os.environ))
+    os.environ.update(cpu_devices_environment(args.cpu_devices, os.environ))
     os.environ.update(deterministic_kernels_environment(os.environ))
     sys.exit(serve(args.queue, lock_path=args.lock, parent_pid=args.parent_pid, poll_seconds=poll,
                    distributed=args.distributed))
@@ -160,6 +172,26 @@ def gemm_environment(route, environ) -> dict:
              if not f.startswith("--xla_gpu_enable_triton_gemm=")]
     if route == "cublas":
         flags.append("--xla_gpu_enable_triton_gemm=false")
+    return {"XLA_FLAGS": " ".join(flags)}
+
+
+def cpu_devices_environment(count: Optional[int], environ) -> dict:
+    """`XLA_FLAGS` that split this process's CPU backend into `count` devices (`CPU_DEVICES_FLAG`),
+    replacing any count `environ` names, or nothing for `None`. XLA runs one program on a few
+    cores; on several devices the engine splits a run's paths and scenarios across them
+    (`engine.market_simulation.sharding`), as across a GPU's or TPU's, with the same numbers to
+    rounding. 128 scenarios of a recalibrated American on a 24-thread CPU (2026-12-17): 6.8 s on
+    one device, 4.1 s on 4, 3.4 s on 8, 3.2 s on 16. A count that does not divide a run's paths
+    or scenarios leaves devices unused, and the run says so (`unused_devices_warning`): powers
+    of two divide the usual counts. XLA reads the flag when it opens the CPU, so it is set before
+    JAX starts; it changes nothing on an accelerator's devices."""
+    if count is None:
+        return {}
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(f"the CPU device count must be a positive integer; got {count!r}")
+    flags = [f for f in environ.get("XLA_FLAGS", "").split() if not f.startswith(CPU_DEVICES_FLAG + "=")]
+    if count > 1:
+        flags.append(f"{CPU_DEVICES_FLAG}={count}")
     return {"XLA_FLAGS": " ".join(flags)}
 
 

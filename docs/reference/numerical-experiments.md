@@ -124,6 +124,14 @@ experiments require separate worker processes. A cuBLAS route request disables
 Triton GEMM selection; it does not prove a particular library kernel or native
 instruction executed.
 
+The device check (`python -m tests.support.precision_devices`) holds a format below float32
+that a device runs natively to the format's own rounding against the CPU's emulation of the same
+operands: one unit roundoff, four for a product format such as TensorFloat-32. Matrix units may
+sum FP8 products with less internal precision than float32; an H100's cuBLAS FP8 products were
+1.2e-4 to 2.1e-4 of `|a|·|b|` from the emulation, where FP8 itself rounds each operand by up to 6%.
+Until 2026-12-17 the check held them to float32's bar and failed 39 of 84 cases in each FP8
+format; they pass now. Emulated formats, float32 and float64 keep float32's or float64's bar.
+
 For direct Python experiments, set compiler flags in a fresh process before JAX
 opens the backend, then call
 `engine.precision.runtime.capture_compiler_runtime()` before backend initialization.

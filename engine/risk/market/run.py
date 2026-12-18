@@ -34,15 +34,27 @@ stochastic rounding (`Precision.store`). A trade's base value is its value on th
 curves in its accumulate format; a zero shift is exactly zero P&L at every precision, in every
 storage format.
 
-With `precision.paired_fraction > 0` a prefix within each scramble is revalued at float64 (the
-paired sample, decision A-13), and the result's `PrecisionReport` measures each VaR and ES on
-it: the figure at the run's precision and at float64 on the same scenarios. They are quantiles,
-so the reported VaR/ES are the run's own, not corrected. The result's `warnings` name every
+With `precision.paired_fraction > 0` a prefix within each scramble is revalued at the reference
+format (`Precision.reference_format`, float64 by default; the paired sample, decision A-13), and
+the result's `PrecisionReport` measures each VaR and ES on it: the figure at the run's precision
+and at the reference on the same scenarios, the run's own P&L before any repriced tail.
+
+With `precision.tail_fraction > 0` (decision A-28) the run's worst scenarios by its own portfolio
+P&L, that share of them rounded up to whole blocks (`tail_count`), are revalued again at the
+reference format, and their P&L replaces the run's in `pnl` and `portfolio_pnl`: VaR and ES
+read only the tail, so they are then the reference's whenever the repriced scenarios hold it.
+They do unless a scenario left out moved into the tail by more than the run's error, and the
+result checks that against the largest change the repricing measured (`TailRepricing`, in its
+precision report), warning when the margin is smaller. The repriced share must hold the
+largest tail a figure reads (`validate_tail`). This is how a run in a format below float32 keeps
+the reference's VaR and ES at the cost of revaluing the tail twice; the other scenarios, and so
+every trade's mean P&L, stay at the run's precision. The result's `warnings` name every
 figure whose precision has no passing row of the evidence table under the run's pricing settings
 (`run_figures`, `pricing_settings`, `engine.precision.evidence`, I-55, I-114; a float64 run has none).
 """
 from dataclasses import dataclass, field
 import dataclasses
+import math
 from typing import Dict, List, Optional, Sequence
 
 import jax
@@ -53,13 +65,13 @@ from engine.instruments.american_swaption import AmericanSwaptionConfig
 from engine.instruments.bermudan_swaption import BermudanSwaptionConfig
 from engine.instruments.european_swaption import SwaptionConfig
 from engine.market_data.market import Market
-from engine.market_simulation.sharding import shard_scenarios, unused_devices_warning
+from engine.market_simulation.sharding import host_array, shard_scenarios, unused_devices_warning
 from engine.precision import (
-    Arithmetic, Precision, PrecisionReport, RunFigures, evidence_warnings, format_name, load,
+    Arithmetic, Precision, PrecisionReport, RunFigures, TailRepricing, evidence_warnings, format_name, load,
     paired_quantile, require_precision,
 )
 from engine.precision.diagnostics import collecting
-from engine.precision.estimate import paired_count
+from engine.precision.estimate import paired_count, paired_paths
 from engine.pricing.config import PricingConfig
 from engine.pricing.options import bound_option_pnl, position_sign
 from engine.pricing.cube import (
@@ -140,7 +152,7 @@ class MarketRiskResult:
     risk_factors: List[str]
     base_currency: str
     warnings: List[str] = field(default_factory=list)
-    #: The precision as run, read from the run's arrays, and with a paired float64 sample each
+    #: The precision as run, read from the run's arrays, and with a paired sample each
     #: VaR/ES measured on it ("portfolio/VaR_99", "portfolio/ES_97.5"); see `PrecisionReport`.
     precision: Optional[PrecisionReport] = None
     uncertainty: Dict = field(default_factory=dict)
@@ -189,6 +201,11 @@ def _market_risk(request, execution):
                 columns.append(column)
     pnl, portfolio_pnl = _in_reporting_currency(tuple(columns),
                                                jnp.asarray(spots, dtype=precision.internal.dtype("reductions")))
+    run_portfolio_pnl, tail = portfolio_pnl, None
+    repriced = tail_count(scenarios.num_scenarios, precision.tail_fraction)
+    if repriced:
+        with phase("repriced_tail"):
+            pnl, portfolio_pnl, tail = _repriced_tail(request, spots, pnl, portfolio_pnl, repriced, execution)
 
     metrics = compute_risk_metrics(pnl[:, None, :], jnp.asarray(0.0, dtype=pnl.dtype),
                                     percentiles=request.quantiles, include_diagnostics=False)
@@ -206,7 +223,7 @@ def _market_risk(request, execution):
     figures = {}
     if paired:
         with phase("paired_sample"):
-            figures = _paired_figures(request, spots, portfolio_pnl, paired, execution)
+            figures = _paired_figures(request, spots, run_portfolio_pnl, paired, execution)
     realized = {"shocks": format_name(shifts),
                 **{f"values/{cfg.trade_id}": format_name(s) for cfg, s in zip(request.trades, stored)}}
 
@@ -215,7 +232,8 @@ def _market_risk(request, execution):
                                  [precision.precision_for(cfg).arithmetic for cfg in request.trades], execution=execution),
                                  replicates=scenarios.replicates, uncertainty_method=(
                                      "moving_block_bootstrap" if scenarios.source == SOURCE_HISTORICAL else
-                                     "replicate_jackknife" if scenarios.replicates > 1 else "unavailable"))
+                                     "replicate_jackknife" if scenarios.replicates > 1 else "unavailable"),
+                                 tail=tail)
     uncertainty = ({"method": "moving_block_bootstrap", "replicates": scenarios.bootstrap_replicates,
                     "block_length": _block_length(scenarios), "seed": scenarios.bootstrap_seed}
                    if scenarios.source == SOURCE_HISTORICAL else
@@ -238,7 +256,8 @@ def _market_risk(request, execution):
         num_scenarios=scenarios.num_scenarios,
         risk_factors=scenarios.factors.labels(),
         base_currency=request.base_currency,
-        warnings=_warnings(request) + [w for w in [unused_devices_warning(scenarios.num_scenarios)] if w],
+        warnings=(_warnings(request) + [w for w in [unused_devices_warning(scenarios.num_scenarios)] if w]
+                  + ([] if tail is None or tail.covered else [_uncovered_tail_warning(tail, scenarios.num_scenarios)])),
         precision=report,
         uncertainty=uncertainty,
     )
@@ -270,29 +289,89 @@ def _in_reporting_currency(columns, spots):
     return _converted(stack_in_blocks(_stacked, columns), spots)
 
 
+def tail_count(num_scenarios: int, fraction: float) -> int:
+    """How many scenarios a repriced tail revalues again (`Precision.tail_fraction`): none at 0,
+    else `fraction` of them rounded up to whole blocks, as a paired sample is counted
+    (`engine.precision.estimate.paired_paths`), so few distinct shapes compile."""
+    return paired_paths(num_scenarios, fraction)
+
+
+def tail_observations(num_scenarios: int, quantiles: Sequence[float]) -> int:
+    """The observations the VaR/ES figures read from the worst end of the P&L: those up to the
+    order statistic of the lowest quantile's VaR (`var_rank`), whose ES averages those below it."""
+    return var_rank(num_scenarios, min(quantiles)) + 1
+
+
+def validate_tail(precision: Precision, num_scenarios: int, quantiles: Sequence[float]) -> None:
+    """A repriced tail holds at least the observations the figures read (`tail_observations`)."""
+    repriced, needed = tail_count(num_scenarios, precision.tail_fraction), tail_observations(num_scenarios, quantiles)
+    if repriced and repriced < needed:
+        raise ValueError(f"precision.tail_fraction={precision.tail_fraction!r} reprices {repriced} of {num_scenarios} "
+                         f"scenarios, fewer than the {needed} the VaR/ES at {min(quantiles):g} read; raise it to at "
+                         f"least {needed / num_scenarios:.3g}")
+
+
+def _reference_arithmetic(precision: Precision, cfg) -> Arithmetic:
+    """The arithmetic a paired sample or a repriced tail revalues `cfg` in: the reference
+    precision's (`Precision.reference_precision`)."""
+    reference = precision.reference_precision
+    return reference.arithmetic_for(reference.precision_for(cfg), f"values/{cfg.trade_id}")
+
+
+def _repriced_tail(request: MarketRiskRequest, spots: Sequence[float], pnl, portfolio_pnl, repriced: int, execution):
+    """`(pnl, portfolio_pnl, TailRepricing)`: the `repriced` scenarios of the worst portfolio P&L
+    revalued again at the reference format (decision A-28), converted at the run's FX `spots`,
+    their P&L in place of the run's, and the check that they held the VaR/ES tail (see the
+    module docstring)."""
+    count = pnl.shape[0]
+    run = np.asarray(host_array(portfolio_pnl), dtype=np.float64)
+    order = np.argsort(run, kind="stable")
+    chosen = jnp.asarray(np.sort(order[:repriced]))
+    shifts = jnp.asarray(request.scenarios.shifts)[chosen]
+    columns = []
+    for cfg in request.trades:
+        arithmetic = _reference_arithmetic(request.precision, cfg)
+        columns.append(_trade_pnl(cfg, request, arithmetic.cast(shifts), arithmetic, execution)[1].astype(pnl.dtype))
+    repriced_pnl, repriced_portfolio = _in_reporting_currency(tuple(columns), jnp.asarray(spots, dtype=pnl.dtype))
+    pnl, portfolio_pnl = pnl.at[chosen].set(repriced_pnl), portfolio_pnl.at[chosen].set(repriced_portfolio)
+    largest = float(np.max(np.abs(np.asarray(host_array(repriced_portfolio), np.float64) - run[np.asarray(chosen)])))
+    boundary = np.sort(np.asarray(host_array(portfolio_pnl), np.float64))[tail_observations(count, request.quantiles) - 1]
+    margin = float(run[order[repriced]] - boundary) if repriced < count else math.inf
+    return pnl, portfolio_pnl, TailRepricing(scenarios=repriced, largest_change=largest, margin=margin,
+                                             covered=repriced == count or margin > largest)
+
+
+def _uncovered_tail_warning(tail: TailRepricing, num_scenarios: int) -> str:
+    return (f"the repriced tail ({tail.scenarios} of {num_scenarios} scenarios, precision.tail_fraction) may not hold "
+            f"every scenario of the VaR/ES tail: repricing moved a scenario's portfolio P&L by up to "
+            f"{tail.largest_change:.6g}, more than the margin {tail.margin:.6g} between the tail and the scenarios "
+            f"left out at the run's precision; raise tail_fraction (decision A-28).")
+
+
 def _paired_figures(request: MarketRiskRequest, spots: Sequence[float], portfolio_pnl, paired: int, execution) -> Dict:
-    """The paired sample (decision A-13): the first `paired` scenarios revalued at float64,
-    converted at the run's FX `spots`, and each VaR and ES at the run's precision and at float64
-    on them.
+    """The paired sample (decision A-13): the first `paired` scenarios revalued at the reference
+    format, converted at the run's FX `spots`, and each VaR and ES at the run's precision
+    (`portfolio_pnl`, before any repriced tail) and at the reference on them.
 
-    Each trade is revalued in the batches a float64 run uses (`scenario_batch_size`): whole
-    batches from the first scenario, then cut to `paired`. A batch of another shape may round
-    differently (XLA vectorizes by shape), so this is what makes the paired values exactly the
-    float64 run's, and it reuses that run's compiled programs."""
-    moves = jnp.asarray(request.scenarios.shifts, dtype=jnp.float64)
-    total = moves.shape[0]
-
+    Each trade is revalued in the batches a run at the reference format uses
+    (`scenario_batch_size`): whole batches from the first scenario, then cut to `paired`. A batch
+    of another shape may round differently (XLA vectorizes by shape), so this is what makes the
+    paired values exactly that run's, and it reuses its compiled programs."""
+    total = request.scenarios.num_scenarios
     replicates = request.scenarios.replicates
     per_rep, paired_rep = total // replicates, paired // replicates
 
-    def float64_pnl(cfg):
+    def reference_pnl(cfg):
+        arithmetic = _reference_arithmetic(request.precision, cfg)
+        moves = arithmetic.cast(request.scenarios.shifts)
         batch = scenario_batch_size(cfg, request.pricing, request.batch_size, moves.dtype.itemsize)
         size = min(per_rep, -(-paired_rep // batch) * batch)
-        return jnp.concatenate([_trade_pnl(cfg, request, moves[i:i + size], None, execution)[1][:paired_rep]
+        return jnp.concatenate([_trade_pnl(cfg, request, moves[i:i + size], arithmetic, execution)[1][:paired_rep]
                                 for i in range(0, total, per_rep)])
 
-    _, paired_pnl = _in_reporting_currency(tuple(float64_pnl(cfg) for cfg in request.trades),
-                                           jnp.asarray(spots, dtype=jnp.float64))
+    reductions = request.precision.reference_precision.internal.dtype("reductions")
+    _, paired_pnl = _in_reporting_currency(tuple(reference_pnl(cfg).astype(reductions) for cfg in request.trades),
+                                           jnp.asarray(spots, dtype=reductions))
     figures = {}
     for q in request.quantiles:
         for name, statistic in (("VaR", value_at_risk), ("ES", expected_shortfall)):
@@ -311,6 +390,7 @@ def validate_request(request: MarketRiskRequest, *, execution: bool = False):
     validate_portfolio(request.trades, request.market, request.pricing, request.precision, request.quantiles,
                        request.batch_size, request.base_currency)
     validate_scenarios(request.trades, request.market, request.precision, request.scenarios)
+    validate_tail(request.precision, request.scenarios.num_scenarios, request.quantiles)
     if execution:
         from engine.precision.execution import prepare_execution
         return prepare_execution(request.precision, stages=("simulation", "pricing"), trades=request.trades,
@@ -411,7 +491,7 @@ def _warnings(request: MarketRiskRequest) -> List[str]:
                "(I-111). Standard errors do not certify nominal coverage, including when zero; see "
                "docs/reference/sampling-uncertainty.md.")
     return out + evidence_warnings(request.precision, request.trades, request.scenarios.num_scenarios,
-                                   run_figures(request.quantiles),
+                                   run_figures(request.quantiles, repriced_tail=request.precision.tail_fraction > 0),
                                    settings=pricing_settings(request.pricing, request.trades),
                                    replicates=request.scenarios.replicates)
 
@@ -428,12 +508,14 @@ def pricing_settings(pricing: PricingConfig, trades: Sequence) -> Dict[str, str]
     return pricing.kernel_settings({t.product for t in trades}, recalibrated=True)
 
 
-def run_figures(quantiles: Sequence[float]) -> RunFigures:
-    """The figures a market-risk run reports, as the evidence table names them (I-55): each
-    trade's mean P&L, and the portfolio's with its VaR and ES at `quantiles`, all the run's own
-    (a paired sample measures VaR and ES, and corrects nothing). The shifts are the simulation
-    stage and the revaluation the pricing stage; there is no scenario market."""
-    labels = [quantile_label(q) for q in quantiles]
+def run_figures(quantiles: Sequence[float], repriced_tail: bool = False) -> RunFigures:
+    """The figures a market-risk run reports at its precision, as the evidence table names them
+    (I-55): each trade's mean P&L, and the portfolio's with its VaR and ES at `quantiles` (a
+    paired sample measures VaR and ES, and corrects nothing). With a `repriced_tail` the VaR and
+    ES are the reference format's, checked by the run itself (`TailRepricing`), so not among
+    them. The shifts are the simulation stage and the revaluation the pricing stage; there is no
+    scenario market."""
+    labels = [] if repriced_tail else [quantile_label(q) for q in quantiles]
     return RunFigures(stages=("simulation", "pricing"), aggregate="portfolio", trade=("PnL",),
                       total=("PnL",) + tuple(f"{name}_{label}" for label in labels for name in ("VaR", "ES")),
                       unit="scenarios", legend="PnL here is the mean P&L over the scenarios.")

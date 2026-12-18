@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from engine.api.artifacts import array_artifact, items_record
 from engine.api.requests import PrecisionSchema, RunRequestConfigSchema, RunRequestSchema, StagePrecisionSchema
 from engine.calibration.cam import CamCalibration
-from engine.precision import IntervalAvailability, MeanEstimate, PrecisionReport
+from engine.precision import IntervalAvailability, MeanEstimate, PrecisionReport, TailRepricing
 from engine.pricing.cube import PRODUCTS
 from engine.risk.counterparty.exposure import ExposureProfile
 from engine.run import EngineIdentity, RunResult
@@ -58,7 +58,7 @@ class QuantileEstimateSchema(BaseModel):
     kind: Literal["quantile"] = "quantile"
     value: List[Optional[float]]
     paired: List[Optional[float]]
-    paired_float64: List[Optional[float]]
+    paired_reference: List[Optional[float]]
     difference: List[Optional[float]]
     paths: int
     paired_paths: int
@@ -70,13 +70,26 @@ def _estimate_schema(estimate) -> Union[MeanEstimateSchema, QuantileEstimateSche
     return schema(**{k: v if k.endswith("paths") else _floats(v) for k, v in fields.items()})
 
 
+class TailRepricingSchema(BaseModel):
+    """`engine.precision.TailRepricing`: a market-risk run's repriced tail (decision A-28)."""
+    scenarios: int
+    largest_change: float
+    margin: Optional[float]
+    covered: bool
+
+    @classmethod
+    def from_dataclass(cls, tail: TailRepricing) -> "TailRepricingSchema":
+        return cls(scenarios=tail.scenarios, largest_change=tail.largest_change,
+                   margin=None if np.isinf(tail.margin) else tail.margin, covered=tail.covered)
+
+
 class PrecisionReportSchema(BaseModel):
     """`engine.precision.PrecisionReport`: the precision as run, read from the run's arrays in
     the worker that ran it (I-12): the policy, each trade's pricing stage, the realized format
     of every stored array, every compute format whose matrix products ran and whether the
     device ran it natively or the engine emulated it (`products`), the devices and backend, and
-    with a paired float64 sample each figure's estimate, keyed `"netting_set/EPE"`,
-    `"trades/<trade id>/PFE_95"`."""
+    with a paired sample each figure's estimate, keyed `"netting_set/EPE"`,
+    `"trades/<trade id>/PFE_95"`; with a repriced market-risk tail, what it revalued (`tail`)."""
     policy: PrecisionSchema
     trades: Dict[str, StagePrecisionSchema]
     realized: Dict[str, str]
@@ -95,6 +108,9 @@ class PrecisionReportSchema(BaseModel):
     #: With `product.diagnostics="counts"`: per stage and operand, the operand values its products
     #: rounded and how many were non-finite, overflowed, underflowed or became subnormal.
     product_ranges: Dict[str, Dict[str, Dict[str, int]]] = Field(default_factory=dict)
+    #: With `tail_fraction`: the scenarios revalued again, the largest change, the margin (null
+    #: when every scenario was repriced) and whether they held the VaR/ES tail.
+    tail: Optional[TailRepricingSchema] = None
 
     @classmethod
     def from_dataclass(cls, report: PrecisionReport) -> "PrecisionReportSchema":
@@ -107,7 +123,8 @@ class PrecisionReportSchema(BaseModel):
                    replicates=report.replicates, uncertainty_method=report.uncertainty_method,
                    interval=report.interval, qualification_scope=report.qualification_scope,
                    product_ranges={stage: {operand: dict(counts) for operand, counts in operands.items()}
-                                   for stage, operands in report.product_ranges.items()})
+                                   for stage, operands in report.product_ranges.items()},
+                   tail=None if report.tail is None else TailRepricingSchema.from_dataclass(report.tail))
 
 
 class RiskMetricsSchema(BaseModel):

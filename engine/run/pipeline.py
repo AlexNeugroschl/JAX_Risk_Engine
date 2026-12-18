@@ -24,8 +24,9 @@ Precision (`engine.precision`, docs/internal/planning/details/precision.md): `si
 calibration, t=0 values, Greeks and reductions use their declared internal roles
 (FP64 by default). Reductions load one stored column and the numeraire at a time
 (`_exposures`). Only a requested `npv_cube` is assembled.
-With `precision.paired_fraction > 0` the first paths are simulated and priced again at float64
-throughout (`_paired_sample`, decision A-13): the exposure means are the two-level estimates,
+With `precision.paired_fraction > 0` the first paths are simulated and priced again at the
+reference format throughout (`Precision.reference_format`, float64 by default; `_paired_sample`,
+decision A-13): the exposure means are the two-level estimates,
 and each figure's estimate is in the result's `PrecisionReport`, which every result carries.
 The result's `warnings` name every figure whose precision has no passing row of the evidence
 table under the run's pricing settings (`precision_warnings`, I-55, I-114; a float64 run has
@@ -180,13 +181,13 @@ def precision_warnings(precision: Precision, trades: Sequence, paths: int, quant
 
 
 def _paired_sample(trades: Sequence, market: Market, model, run, paths: int, execution) -> PairedColumns:
-    """The paired float64 sample (decision A-13): the first `paths` paths simulated and priced
-    again at float64 throughout, on the same calibrated model, as columns `[n, D]` and the
-    numeraire `[n, D]`. A Sobol sequence's first points do not depend on the sample size, and
-    every kernel is per path. This checks FP64 scenario arithmetic on that same model;
-    it does not recalibrate an FP32 model in FP64."""
+    """The paired sample (decision A-13): the first `paths` paths simulated and priced again at
+    the reference format throughout (`Precision.reference_precision`), on the same calibrated
+    model, as columns `[n, D]` and the numeraire `[n, D]`. A Sobol sequence's first points do not
+    depend on the sample size, and every kernel is per path. This checks the scenario arithmetic
+    at the reference format on that same model; it does not recalibrate the model."""
     simulation = run.simulation
-    reference = Precision.reference()
+    reference = run.precision.reference_precision
     scenarios = _simulate(market, dataclasses.replace(simulation, samples=paths), model, reference, execution)
     columns = _value_paths(trades, market, scenarios, run.reporting_currency, run.pricing,
                            simulation.swaption_vol_decay, reference, execution)
@@ -239,7 +240,7 @@ def _exposures(trades: Sequence, start: List[float], columns, scenarios, market:
                paired: Optional[PairedColumns] = None, replicates: int = 1,
                dtype=jnp.float64) -> "tuple[ExposureProfile, List[ExposureProfile]]":
     """Netting-set and per-trade profiles, deflated by the LGM numeraire, EE_B against the base
-    currency's discount curve, time weights on the simulation dates; with the `paired` float64
+    currency's discount curve, time weights on the simulation dates; with the `paired`
     sample, their two-level estimates. Reductions over paths load `columns` individually and
     the stored numeraire at the selected reductions dtype (cast point 5).
 

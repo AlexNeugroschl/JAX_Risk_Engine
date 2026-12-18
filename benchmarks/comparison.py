@@ -22,10 +22,14 @@ BACKENDS = {"cpu": "cpu", "gpu": "cuda,cpu", "tpu": "tpu,cpu"}
 #: The ORE baseline, a row of the API comparison like any device's.
 ORE = "ore"
 SMOKE_WORKLOADS = ("comparison_single", "comparison_portfolio")
-WORKLOADS = (*SMOKE_WORKLOADS, "american_swaptions")
+WORKLOADS = (*SMOKE_WORKLOADS, "american_swaptions", "american_exposure")
 #: Scenarios revalued in one call, more than a run's default of 256: each call has a fixed launch
 #: cost on an accelerator. The grid engine takes fewer where its memory budget holds fewer.
 BATCH_SIZE = 4096
+#: The devices a CPU point's engine splits its CPU into (`engine.api.worker.cpu_devices_environment`):
+#: XLA runs one program on a few cores. 8 on a 24-thread CPU took a recalibrated American's 128
+#: scenarios from 6.8 s to 3.4 s, 16 to 3.2 s (2026-12-17); a power of two divides the counts.
+CPU_DEVICES = min(8, 2 ** ((os.cpu_count() or 1).bit_length() - 1))
 
 
 def unsupported(backend, name):
@@ -39,6 +43,9 @@ def worker(arguments, destination):
     """One fresh process per point; select a backend before JAX is imported."""
     os.environ["JAX_PLATFORMS"] = BACKENDS[arguments["backend"]]
     os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "false"
+    if arguments["backend"] == "cpu":
+        from engine.api.worker import cpu_devices_environment
+        os.environ.update(cpu_devices_environment(arguments["cpu_devices"], os.environ))
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     route = arguments.get("gemm", "auto")
     if arguments["backend"] == "gpu" and route != "auto":
@@ -77,7 +84,8 @@ def worker(arguments, destination):
 
 
 def collect(directory, paths, seeds, backends, formats, workloads, timeout, rtol=1e-4, atol=1e-8,
-            reference_seeds=None, reference_paths=None, gemm="auto", expected_gpu=None, batch_size=BATCH_SIZE):
+            reference_seeds=None, reference_paths=None, gemm="auto", expected_gpu=None, batch_size=BATCH_SIZE,
+            cpu_devices=CPU_DEVICES):
     """Persist the full expected matrix before starting; never reuse stale worker results."""
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -96,7 +104,7 @@ def collect(directory, paths, seeds, backends, formats, workloads, timeout, rtol
                                  "paths": count, "seeds": reference_seeds,
                                  "directory": f"{campaign}/cpu/independent-reference/{count}"})
     for point in requests:
-        point.update(gemm=gemm, expected_gpu=expected_gpu, batch_size=batch_size)
+        point.update(gemm=gemm, expected_gpu=expected_gpu, batch_size=batch_size, cpu_devices=cpu_devices)
     atomic_json(directory / "manifest.json", {"schema_version": 1, "requests": requests})
     for point in requests:
         destination = directory / point["directory"]
@@ -341,6 +349,9 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE,
                         help="scenarios revalued in one call, fewer where an option's memory budget holds fewer "
                              "(default %(default)s)")
+    parser.add_argument("--cpu-devices", type=int, default=CPU_DEVICES,
+                        help="devices a CPU point's engine splits its CPU into, across which it splits the paths and "
+                             "scenarios (default %(default)s; 1: one device)")
     parser.add_argument("--ore-threads", type=int, default=os.cpu_count(),
                         help="ORE's own threads, over which it splits the trades (default: every logical CPU, %(default)s)")
     parser.add_argument("--reference-seeds", type=int, nargs="+", help="disjoint CPU FP64 reference seeds")
@@ -385,8 +396,8 @@ def main(argv=None):
     if args.reference_paths and (len(set(args.reference_paths)) != len(args.reference_paths)
             or any(n < 128 or n & (n - 1) for n in args.reference_paths)):
         parser.error("reference counts must be distinct powers of two >= 128")
-    if min(args.repeats, args.batch_size, args.ore_threads) < 1:
-        parser.error("--repeats, --batch-size and --ore-threads must be positive")
+    if min(args.repeats, args.batch_size, args.ore_threads, args.cpu_devices) < 1:
+        parser.error("--repeats, --batch-size, --ore-threads and --cpu-devices must be positive")
     if args.transport == "api":
         if args.reference_seeds or args.reference_paths:
             parser.error("independent precision references require --transport direct; API mode compares matched ORE outputs")
@@ -395,7 +406,7 @@ def main(argv=None):
     if not args.merge:
         collect(args.out, sorted(args.paths), args.seeds, args.backends, args.formats, args.workloads, args.timeout,
                 args.rtol, args.atol, args.reference_seeds, args.reference_paths,
-                args.gemm, args.expected_gpu, args.batch_size)
+                args.gemm, args.expected_gpu, args.batch_size, args.cpu_devices)
     points = load_points(args.merge or [args.out])
     data = write_report(args.out, points, args.rtol, args.atol)
     print(f"Comparison report: {args.out / 'report.md'}", flush=True)

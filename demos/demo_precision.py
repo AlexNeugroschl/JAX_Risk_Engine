@@ -248,7 +248,7 @@ print(f"  {report.paired_paths} of {report.paths} scenarios re-run at float64:")
 print(f"  {'figure':<20}{'run':>16}{'paired, run':>16}{'paired, FP64':>16}{'difference':>14}")
 for key, figure in report.figures.items():
     print(f"  {key:<20}{float(figure.value):>16,.2f}{float(figure.paired):>16,.2f}"
-          f"{float(figure.paired_float64):>16,.2f}{float(figure.difference):>14,.2f}")
+          f"{float(figure.paired_reference):>16,.2f}{float(figure.difference):>14,.2f}")
 print("  (VaR and ES are quantiles: measured on the pair, not corrected; decision A-13. ES at a\n"
       "  quantile whose tail is empty on the paired scenarios is nan, as ORE refuses it.)")
 

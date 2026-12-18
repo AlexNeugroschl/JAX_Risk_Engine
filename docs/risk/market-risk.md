@@ -184,10 +184,23 @@ are keyed by them). The integer
 `result.precision` is the run's `PrecisionReport`: the policy, each trade's stage, the
 formats the shifts and each P&L were stored in (read from the arrays) and the device. With
 `precision.paired_fraction > 0` the first scenarios (whole blocks of 32) are revalued again at
-float64, and each VaR and ES is measured on them: `figures["portfolio/VaR_99"]` holds the run's
-VaR, the VaR of the paired scenarios at the run's precision and at float64, and their
-difference. VaR and ES are quantiles, so the reported figures are the run's own, not corrected
-(decision A-13); an ES whose tail is empty on the paired scenarios is NaN.
+`precision.reference_format` (float64 by default, or float32), and each VaR and ES is measured on
+them: `figures["portfolio/VaR_99"]` holds the run's VaR, the VaR of the paired scenarios at the
+run's precision and at the reference, and their difference. VaR and ES are quantiles, so the
+paired sample measures them and corrects nothing (decision A-13); an ES whose tail is empty on the
+paired scenarios is NaN.
+
+**Repricing the tail** (decision A-28). VaR and ES read only the worst scenarios, so with
+`precision.tail_fraction > 0` the run revalues its worst scenarios by its own portfolio P&L, that
+share of them rounded up to whole blocks of 32, again at the reference format, and their P&L
+replaces the run's in `pnl` and `portfolio_pnl`. VaR and ES are then the reference's whenever the
+repriced scenarios hold the tail: they do unless a scenario left out moved into it by more than
+the run's error. `result.precision.tail` checks that: the largest change the repricing measured
+against the margin between the tail and the best scenario left out, and the run warns when the
+margin is smaller. A share that cannot hold the lowest quantile's tail is refused before any work.
+On the American workload's 128 scenarios, repricing 5% at float64 left BF16's VaR/ES errors (up to
+1.9%) and FP8's (up to 16%) at 0. The other scenarios, and so each trade's mean P&L, stay at the
+run's precision, and the evidence warnings no longer name the VaR and ES.
 
 Every price function derives its working dtype from the curve it is given, so a float32
 revaluation is float32 end to end (strict dtype promotion in CI) — a property pinned by

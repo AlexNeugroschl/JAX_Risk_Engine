@@ -333,7 +333,7 @@ def test_worker_selects_device_and_checks_observed_placement(tmp_path, monkeypat
         return {"warm_compiles": 0, "metadata": {"execution_devices": ["gpu:0 (unexpected)"]}}
     monkeypatch.setattr("tests.support.precision_timing._child", child)
     arguments = {"backend": "cpu", "campaign": "comparison_single", "label": "float64", "paths": 128,
-                 "seeds": [1, 2, 3]}
+                 "seeds": [1, 2, 3], "cpu_devices": 1}
     with monkeypatch.context() as context:
         # The real worker is a fresh process. Keep its process flags isolated here too.
         context.setattr(os, "environ", dict(os.environ, JAX_DEFAULT_DEVICE="cpu"))

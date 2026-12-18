@@ -1,10 +1,13 @@
 """
-Estimates from a paired float64 sample (docs/internal/planning/details/precision.md §9; decision A-13).
+Estimates from a paired sample at a reference format (docs/internal/planning/details/precision.md §9;
+decision A-13).
 
-A run at reduced precision can re-run a prefix within each independent scramble at float64:
-the same random numbers, since a scrambled Sobol sequence's first `n` points do not depend on
-how many follow, and every kernel is per path, so the float64 re-run equals those paths of a
-float64 run bit for bit. Each figure then compares the two on the same paths.
+A run at reduced precision can re-run a prefix within each independent scramble at its reference
+format (`Precision.reference_format`: float64 by default, or float32): the same random numbers,
+since a scrambled Sobol sequence's first `n` points do not depend on how many follow, and every
+kernel is per path, so the re-run equals those paths of a run at the reference format bit for
+bit. Each figure then compares the two on the same paths. "float64" below is the reference
+format.
 
 **Means** (EPE, ENE): the two-level estimator. With `f` the per-path quantity at the run's
 precision on all `N` paths and `g` the same at float64 on the `n` paired paths,
@@ -34,7 +37,8 @@ One scramble returns NaN standard errors. These are variance diagnostics; Studen
 intervals are not certified for unobserved tails (I-111). `replicates=None` retains the explicitly IID estimator for
 standalone callers with independent observations.
 
-Every estimate is computed in float64 (decision A-10: reductions over paths are float64).
+Every estimate is computed in the wider of the two samples' formats: float64 unless both are
+float32 (a run with 64-bit mode off, whose reference is float32).
 Depends on JAX and NumPy only.
 """
 import math
@@ -74,19 +78,20 @@ def paired_indices(paths: int, paired: int, replicates: int = 1):
 
 @jax.jit
 def replicate_standard_error(estimates):
-    """SE of a mean of independent equal-sized replicate estimates, in float64.
+    """SE of a mean of independent equal-sized replicate estimates, in their format (float64,
+    or float32 in a run with 64-bit mode off).
 
     One replicate cannot estimate its sampling uncertainty. This function returns one
     empirical SE, not a nominal confidence bound; see `IntervalAvailability` (I-111).
     """
-    estimates = jnp.asarray(estimates, dtype=jnp.float64)
+    estimates = jnp.asarray(estimates)
     if estimates.shape[0] < 2:
-        return jnp.full(estimates.shape[1:], jnp.nan, dtype=jnp.float64)
+        return jnp.full(estimates.shape[1:], jnp.nan, dtype=estimates.dtype)
     return jnp.std(estimates, axis=0, ddof=1) / jnp.sqrt(estimates.shape[0])
 
 
 def paired_paths(num_paths: int, fraction: float) -> int:
-    """How many of `num_paths` are re-run at float64 for `Precision.paired_fraction`: none at
+    """How many of `num_paths` are re-run at the reference format for `Precision.paired_fraction`: none at
     0, else `fraction` of them rounded up to whole blocks of `BLOCK` paths (at least one block,
     at most every path). Whole blocks keep the paired paths' block scales those of the run, and
     keep the number of distinct paired shapes, each compiled once, small."""
@@ -129,12 +134,12 @@ class QuantileEstimate:
 
     value: the figure from every path at the run's precision, the one the run reports.
     paired: the same statistic on the `paired_paths` at the run's precision.
-    paired_float64: the same statistic on the `paired_paths` at float64.
-    difference: `paired - paired_float64`, the measured precision error.
+    paired_reference: the same statistic on the `paired_paths` at the reference format.
+    difference: `paired - paired_reference`, the measured precision error.
     """
     value: jax.Array
     paired: jax.Array
-    paired_float64: jax.Array
+    paired_reference: jax.Array
     difference: jax.Array
     paths: int
     paired_paths: int
@@ -155,14 +160,17 @@ def paired_quantile(statistic: Callable[[jax.Array], jax.Array], low, high, repl
     With `replicates=None`, the paired sample is a single prefix."""
     low, high = _paired(low, high)
     sample = low[:high.shape[0]] if replicates is None else low[paired_indices(len(low), len(high), replicates)]
-    paired, paired_float64 = statistic(sample), statistic(high)
-    return QuantileEstimate(value=statistic(low), paired=paired, paired_float64=paired_float64,
-                            difference=paired - paired_float64, paths=low.shape[0], paired_paths=high.shape[0])
+    paired, paired_reference = statistic(sample), statistic(high)
+    return QuantileEstimate(value=statistic(low), paired=paired, paired_reference=paired_reference,
+                            difference=paired - paired_reference, paths=low.shape[0], paired_paths=high.shape[0])
 
 
 def _paired(low, high) -> Tuple[jax.Array, jax.Array]:
-    """Both samples at float64; the paired one no longer than the run, with the same figure shape."""
-    low, high = jnp.asarray(low, dtype=jnp.float64), jnp.asarray(high, dtype=jnp.float64)
+    """Both samples in the wider of their formats (see the module docstring); the paired one no
+    longer than the run, with the same figure shape."""
+    low, high = jnp.asarray(low), jnp.asarray(high)
+    dtype = jnp.promote_types(low.dtype, high.dtype)
+    low, high = low.astype(dtype), high.astype(dtype)
     if low.ndim == 0 or high.ndim == 0 or high.shape[1:] != low.shape[1:] or not 0 < high.shape[0] <= low.shape[0]:
         raise ValueError(f"a paired sample [n, ...] must match the run's [N, ...] figure shape, 0 < n <= N; "
                          f"got {high.shape} against {low.shape}")

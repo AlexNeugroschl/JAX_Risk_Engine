@@ -22,7 +22,7 @@ format, the kernels' products run in the compute format, and the trade's cube co
 at the storage format. Every product is priced in difference form at every precision (F-07;
 the Bermudan/American rollback since 2026-10-13). t=0 values are float64 (A-10). An option's
 exercise decisions on each path and date are the wrapper's (`PortfolioValuation.exercised`).
-`value_paths` prices the paths alone, as the paired float64 sample of a reduced-precision run
+`value_paths` prices the paths alone, as the paired sample of a reduced-precision run
 does (decision A-13).
 
 Trades name their currency and index; the market supplies the curves and volatilities and the
@@ -269,7 +269,7 @@ def value_paths(trades: Sequence[Trade], market: Market, scenarios: ScenarioMark
                 pricing: PricingConfig = PricingConfig(), decay: str = "ForwardVariance",
                 precision: Precision = Precision()) -> List[Union[jax.Array, Stored]]:
     """Every trade on every path and date only (no t=0 value): `PortfolioValuation.columns`.
-    The paired float64 sample of a reduced-precision run reprices its paths with it
+    The paired sample of a reduced-precision run reprices its paths with it
     (`engine.run.pipeline`)."""
     require_precision("value_paths' precision", precision)
     validate_trades(trades, market, pricing, precision)

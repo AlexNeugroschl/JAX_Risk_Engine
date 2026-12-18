@@ -1,7 +1,9 @@
 """Benchmark-only ORE worker behind the production /runs API and job queue.
 
-ORE executes NPV and trade-level HISTSIM_VAR in disjoint native batches. Portfolio
+Market risk: ORE executes NPV and trade-level HISTSIM_VAR in disjoint native batches. Portfolio
 P&L and RiskStatistics reuse those results; the two-run correctness oracle is not timed.
+Exposure: ORE's EXPOSURE and PFE analytics, their netting-set and trade reports alone (no cube or
+scenario dump), as the result's exposure profiles (`ore_exposure_document`).
 No production endpoint or pricing implementation is replaced.
 """
 import argparse
@@ -80,12 +82,56 @@ def ore_result(schema, threads=1):
     return RunResult(request=request, engine=identity, market_risk=result)
 
 
+#: ORE's exposure report columns, by the result's `ExposureProfileSchema` names.
+ORE_PROFILES = {"times": "Time", "epe": "EPE", "ene": "ENE", "ee_b": "BaselEE", "eee_b": "BaselEEE",
+                "epe_b": "TimeWeightedBaselEPE", "eepe_b": "TimeWeightedBaselEEPE"}
+
+
+def ore_exposure_document(schema, threads=1):
+    """The request's exposure by ORE (`ore_exposure_profiles`), its trades split over `threads` of
+    ORE's own, as a result document's exposure section and trade rows carry it: each profile under
+    the result's names (`ORE_PROFILES`; PFE at the one quantile ORE's run takes). ORE's `Time`
+    labels are its own day count's; nothing compares them."""
+    import numpy as np
+
+    from engine.precision import Precision
+    from engine.risk.market.var_es import quantile_label
+    from tests.support.ore_xva_oracle import NETTING_SET_PROFILE, ore_exposure_profiles
+
+    request = schema.check()
+    if request.analytics != ("exposure",):
+        raise ValueError("ORE benchmark runs the exposure analytic alone")
+    if request.config.precision != Precision():
+        raise ValueError("ORE benchmark supports float64 only")
+    quantiles = request.config.exposure.pfe_quantiles
+    if len(quantiles) != 1:
+        raise ValueError("ORE's exposure run takes one PFE quantile")
+    profiles = ore_exposure_profiles(request.market, request.portfolio, request.config.cam(), request.config.pricing,
+                                     quantiles[0], threads)
+
+    def profile(columns):
+        out = {name: np.asarray(columns[column], dtype=np.float64).tolist() for name, column in ORE_PROFILES.items()}
+        out["pfe"] = {f"PFE_{quantile_label(quantiles[0])}": np.asarray(columns["PFE"], dtype=np.float64).tolist()}
+        return out
+
+    simulation = request.config.simulation
+    return {"analytics": ["exposure"], "asof": request.market.asof.ISO(), "base_currency": request.config.base_currency,
+            "exposure": {"dates": [d.ISO() for d in simulation.dates], "netting_set": profile(profiles[NETTING_SET_PROFILE])},
+            "trades": [{"trade_id": t.trade_id, "product": t.product, "exposure": profile(profiles[t.trade_id])}
+                       for t in request.portfolio],
+            "warnings": []}
+
+
 def ore_job(job, threads):
     from engine.api.requests import RunRequestSchema
     from engine.api.results import run_result_document
     from engine.api.worker import JobResult
 
     schema = RunRequestSchema.model_validate_json(job.request)
+    if "exposure" in schema.analytics:
+        body = ore_exposure_document(schema, threads)
+        body.update(run_id=job.id, benchmark_implementation="ore", benchmark_ore_app_runs=1)
+        return JobResult(json.dumps(body, allow_nan=False), {})
     result = ore_result(schema, threads)
     document, artifacts = run_result_document(result, schema, job.id, f"/runs/{job.id}/artifacts")
     # This identity is explicit even though the HTTP/queue plumbing is shared.

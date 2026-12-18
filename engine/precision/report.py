@@ -18,13 +18,16 @@ run's precision was, read from what it did, and how far its figures are from flo
       backend       "cpu" | "gpu" | "tpu"          the JAX backend of the process that ran it
       jax_version   str
       paths, paired_paths                          the run's paths (or scenarios), and how many
-                                                   of them were re-run at float64
+                                                   of them were re-run at the reference format
       replicates, uncertainty_method               independent scrambles and the error method;
                                                    one scramble reports unavailable errors
       figures       {figure: MeanEstimate | QuantileEstimate}
                                                    with a paired sample (`paired_fraction`),
                                                    per figure: "netting_set/EPE",
                                                    "trades/<trade id>/PFE_95", "portfolio/VaR_99"
+      tail          TailRepricing | None           with a repriced tail (`tail_fraction`, market
+                                                   risk), what was revalued again and whether it
+                                                   held the VaR/ES tail
       product_ranges {stage: {operand: {count: n}}}
                                                    with `ProductOptions.diagnostics="counts"`, how
                                                    many operand values each stage's products could
@@ -41,7 +44,7 @@ pricing settings (`engine.precision.evidence`, I-55, I-114).
 Depends on JAX and NumPy only.
 """
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Tuple, Union
+from typing import Any, Iterable, Mapping, Optional, Tuple, Union
 
 import jax
 
@@ -53,6 +56,24 @@ from engine.precision.storage import Stored
 from engine.precision.uncertainty import IntervalAvailability
 
 Estimate = Union[MeanEstimate, QuantileEstimate]
+
+
+@dataclass(frozen=True)
+class TailRepricing:
+    """A market-risk run's repriced tail (`Precision.tail_fraction`, decision A-28): its worst
+    `scenarios` by the run's portfolio P&L, revalued again at the reference format.
+
+    largest_change: the largest move of a repriced scenario's portfolio P&L, |reference - run|.
+    margin: how far the best scenario left out lies above the VaR/ES tail's least extreme
+        observation (the tail of the lowest quantile, after repricing); infinite when every
+        scenario was repriced.
+    covered: `margin > largest_change`: a scenario left out could have entered the tail only
+        with an error larger than any the repricing measured. Without it the run warns.
+    """
+    scenarios: int
+    largest_change: float
+    margin: float
+    covered: bool
 
 
 @dataclass(frozen=True)
@@ -72,6 +93,7 @@ class PrecisionReport:
     replicates: int = 1
     uncertainty_method: str = "unavailable"
     product_ranges: Mapping[str, Any] = field(default_factory=dict)
+    tail: Optional[TailRepricing] = None
     #: Applies to every figure/entry, including zero empirical SEs and unpaired runs.
     #: Standard errors above remain raw variance diagnostics, never nominal bounds.
     interval: IntervalAvailability = field(default_factory=IntervalAvailability)

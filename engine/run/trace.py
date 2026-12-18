@@ -37,7 +37,7 @@ from typing import Callable, Dict, Optional
 #: The phases of a run (`engine.run.pipeline`, then market risk's `engine.risk.market.run` and the
 #: run request's `engine.run.run_request`), in the order they run.
 PHASES = ("calibration", "simulation", "pricing", "paired_sample", "exposure", "base_npv", "greeks", "scenarios",
-          "revaluation")
+          "revaluation", "repriced_tail")
 #: One region per trade inside "greeks", named `greeks/trade<index>/<config type>`.
 GREEKS_TRADE_PREFIX = "greeks/"
 #: One region per trade inside "pricing" (its cube column) and "revaluation" (its P&L), named

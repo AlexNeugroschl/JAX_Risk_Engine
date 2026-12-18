@@ -305,6 +305,14 @@ between, ORE's linear interpolation, flat beyond the grid) and applied to every 
 path by one matrix product (2026-10-13; until then each path interpolated each column at every
 node and quadrature point, 0.3 to 0.7 MB per path and step, I-83).
 
+What no other path shares is rolled back as ORE does it, by interpolating each column at the
+quadrature's points (`_interpolated_rollback`, decision A-29): the level alone (today's price, the
+AD Greeks) and a lone path on a model of its own, which is every market-risk scenario of an option
+recalibrated in each scenario. Building an operator for one use cost more than the rollback: 128
+such scenarios of an American took 35 s with it and 6.8 s without on a CPU. Both forms give the
+same numbers to rounding; the interpolation scans the quadrature nodes eight at a time, which XLA
+fuses into one loop body.
+
 ### 6. Each cashflow's value: a coefficient times a function of the state
 
 ORE's `CashflowInfo::pv` calculators, at every grid node, signed by the holder's side of each

@@ -97,6 +97,23 @@ class TestTheWorkerRunsDeterministicKernels:
         assert seen[XLA_FLAGS] == DETERMINISTIC
         assert Path(seen["JAX_COMPILATION_CACHE_DIR"]) == tmp_path.resolve() / worker.COMPILATION_CACHE_DIRNAME
 
+    def test_cpu_devices_are_opt_in_and_replace_any_inherited_count(self, monkeypatch, tmp_path):
+        """`--cpu-devices N` splits the CPU into N devices before JAX starts; without it the
+        worker leaves the CPU as it inherits it, and a count replaces an inherited one."""
+        count = "--xla_force_host_platform_device_count"
+        assert worker.cpu_devices_environment(None, {XLA_FLAGS: "--a"}) == {}
+        assert worker.cpu_devices_environment(8, {XLA_FLAGS: f"--a {count}=2"}) == {XLA_FLAGS: f"--a {count}=8"}
+        assert worker.cpu_devices_environment(1, {XLA_FLAGS: f"{count}=2"}) == {XLA_FLAGS: ""}
+        for bad in (0, -1, 2.0, True):
+            with pytest.raises(ValueError, match="positive integer"):
+                worker.cpu_devices_environment(bad, {})
+        monkeypatch.setattr(os, "environ", {"PATH": os.environ.get("PATH", "")})
+        seen = {}
+        monkeypatch.setattr(worker, "serve", lambda *args, **kwargs: seen.update(os.environ) or 0)
+        with pytest.raises(SystemExit):
+            worker.main(["--queue", str(tmp_path / "jobs.sqlite3"), "--cpu-devices", "4"])
+        assert seen[XLA_FLAGS].split() == [f"{count}=4", DETERMINISTIC]
+
     def test_the_test_processes_run_them_too(self):
         """`tests/conftest.py`: the tests price in-process, on a GPU shared by every test
         process."""

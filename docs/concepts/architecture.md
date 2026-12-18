@@ -493,7 +493,9 @@ be common to every path, a bias. The single pass is a compute format of its own,
 `<format>_1x`. The
 Bermudan/American induction is written so since 2026-10-13 (I-83): one rollback operator per
 step and the cashflows' functions on the state grid, each shared by every path, applied to each
-path's deviation from the induction on the level curves.
+path's deviation from the induction on the level curves. Where no other path shares a model (the
+level; a market-risk scenario of a recalibrated option) the rollback interpolates as ORE's does
+(decision A-29): no product there, so it runs in the accumulate format.
 
 **The cast points.** Only these read the policy; everything between them follows the dtype
 of its inputs (kernels cast their own constant inputs, coupon tables, volatilities and

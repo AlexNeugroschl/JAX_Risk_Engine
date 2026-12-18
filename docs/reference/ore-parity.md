@@ -355,7 +355,8 @@ by default) where QuantLib's Brent stops at 1e-8.
 ## 7. American & Bermudan swaptions: numeric LGM backward induction
 
 **This engine:** `engine/pricing/lgm_grid.py` — `_hagan_quadrature_weights`,
-`_rollback_operator` (the convolution as one matrix per step), `_basis` and `_Coefficients`
+`_rollback_operator` (the convolution as one matrix per step, where paths share a model) and
+`_interpolated_rollback` (the convolution as ORE interpolates it, where none does, A-29), `_basis` and `_Coefficients`
 (each cashflow's deflated value as a coefficient times a function of the state), `_induction`
 (the loop, on a level and on each path's deviation, 2026-10-13) — with the LGM's bond price in
 `engine/models/lgm.py`, plus

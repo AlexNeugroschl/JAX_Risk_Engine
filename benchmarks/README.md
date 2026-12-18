@@ -39,8 +39,14 @@ emulated row is accuracy evidence, never speed evidence.
 | `comparison_single` | One payer swap | — |
 | `comparison_portfolio` | Two swaps, a European, a Bermudan and a bond | Fixed LGM, coarse grid |
 | `american_swaptions` | 100 American swaptions in USD, 1 month to 20 years to the first exercise, on swaps of 2 to 30 years | Recalibrated in every scenario, ORE's default grid |
+| `american_exposure` | The same 100 Americans: their exposure, one calibrated LGM simulated to the book's last maturity (`--paths` is the paths) | Calibrated once, as ORE's exposure simulation keeps them; ORE's default grid |
 
-The first two are the default, a smoke test. `american_swaptions` is the workload to time. Its book is
+The first two are the default, a smoke test. The other two are the workloads to time, and measure
+different things. In `american_swaptions` every scenario recalibrates every option, so each has a
+model of its own and nothing shares its rollback: the engine interpolates it as ORE does (decision
+A-29), no matrix product, so the low formats change little but the cashflows' products. It measures
+FP32 speed and ORE parity. In `american_exposure` every path of a date shares one model per option,
+so the rollback is one matrix product per step: it measures what BF16 and FP8 buy. Its book is
 kept in [data/american_swaptions.json.gz](data/american_swaptions.json.gz), so that every machine and
 every later version prices the same trades. The [dataset generator](../dataset/README.md) wrote it:
 
@@ -49,13 +55,22 @@ python -m dataset build --mix american=100 --currencies USD --analytics market_r
 ```
 
 Its scenarios are 10-day Monte Carlo moves with the covariance of the book's own 500-day history, so
-any count and any number of seeds can be drawn. Its calibration tolerance is 1e-3 for ORE and the
+any count and any number of seeds can be drawn. The exposure workload's model is the dataset
+generator's for an exposure run (`dataset.request`: reversion 0.03, a coterminal basket to ten
+years, the options' swap index) on the generator's dates to the book's last maturity, 13 dates to 50 years. Its calibration tolerance is 1e-3 for ORE and the
 engine alike: the engine fits every basket to rounding, but ORE's optimizer stops up to a few 1e-4
 short on a nearly worthless swaption, and at 1e-4 ORE then refuses the whole run.
 
 **Batch size** (`--batch-size`, 4,096 by default, a run's own default being 256): the scenarios
 revalued in one call. Each call has a fixed launch cost on an accelerator. An option takes fewer
-where its memory budget, an eighth of the device's memory, holds fewer.
+where its memory budget, an eighth of the device's memory, holds fewer. An exposure workload's paths
+are priced in blocks its memory budget sets.
+
+**CPU devices** (`--cpu-devices`, 8 by default, at most the logical CPUs): a CPU point's engine
+splits the CPU into that many devices and each job's scenarios or paths across them
+(`jax-risk-worker --cpu-devices`), as across an accelerator's devices. XLA runs one program on a
+few cores, so one device leaves most of a large CPU idle: a recalibrated American's 128 scenarios took
+6.8 s on one device and 3.4 s on 8 of a 24-thread CPU (2026-12-17). ORE's row uses `--ore-threads`.
 
 ### The ORE baseline, measured once
 
@@ -77,9 +92,17 @@ The join requires the same requests and the same ORE version, and that all the e
 from one source tree. For 16,384 scenarios, use the engine's own float64 run as the reference
 (`--transport direct`) once it matches ORE at 2,048.
 
-Leave `american_swaptions` on the engine's CPU to accuracy checks: 128 scenarios in float64 took 27
-minutes (the same day, not a controlled timing), since every scenario builds its own rollback on ORE's
-301-point grid.
+On `american_exposure` ORE took 0.46 s a trade and path on one thread over the 13 dates, and its
+threads split the trades (4 threads ran 4 trades twice as fast as one, the same numbers): an
+estimated 1 to 2 hours for the book at 2,048 paths on 24 threads. Measure it once the same way
+(`--workloads american_exposure --backends ore`). ORE draws its own paths (decision X-1), so an exposure
+row's accuracy is read against the engine's float64 CPU run on the same paths, and its netting-set
+EPE's difference from ORE's, a sampling difference, is shown beside it ("EPE vs ORE"). On 4 of the
+Americans at 2,048 paths the engine's EPE was ORE's at 512 within that difference.
+
+Until 2026-12-17 every recalibrated scenario built its own `[301, 301]` rollback operator and used it
+once: 128 scenarios of the American book took 27 minutes in float64 on the engine's CPU. Interpolated
+as ORE does (A-29) and on 8 CPU devices, one American's 128 scenarios take about 3 s.
 
 Each implementation/device/format/count gets a fresh API and worker, an isolated queue,
 and its own logs. Startup and device discovery finish before measurement. The engine's **first

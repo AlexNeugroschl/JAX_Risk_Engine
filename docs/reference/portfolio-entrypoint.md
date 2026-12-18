@@ -113,7 +113,9 @@ accumulate)` of format names per adjustable stage, each `"float64"` by default:
 | `rounding` | `"nearest"` (default) or `"stochastic"`: how values are rounded into a storage format below 32 bits. Stochastic rounding without such a format is refused. |
 | `rounding_seed` | Non-negative integer, 0 by default: the seed of the stochastic rounding. |
 | `offset` | `"block"` (default) or `"none"`: the layout of a storage format below 32 bits. With `"block"` a block of 32 paths whose values sit close together against their level (one sign, the farthest at most three times the nearest) is stored as its deviations from its midpoint, kept beside its scale (I-75, 2026-10-09); `"none"` stores the values themselves. `"none"` without such a format is refused. |
-| `paired_fraction` | In [0, 1], 0 by default: the share of paths also simulated and priced at float64 throughout (rounded up to whole blocks of 32 paths), to measure the run against float64 (2026-10-02). |
+| `paired_fraction` | In [0, 1], 0 by default: the share of paths also simulated and priced at `reference_format` throughout (rounded up to whole blocks of 32 paths), to measure the run against it (2026-10-02). |
+| `tail_fraction` | In [0, 1], 0 by default: market risk's share of worst scenarios revalued again at `reference_format`, so its VaR and ES are the reference's (decision A-28). A portfolio run has no tail and refuses it (the run request). |
+| `reference_format` | `"float64"` (default) or `"float32"`: the format of the paired sample and the repriced tail; float32 keeps a run that names no float64 anywhere (a TPU's) free of it (2026-12-17). |
 
 `compute` is the format of a stage's matrix products (their operands, and how the product
 runs), `accumulate` the format the products accumulate in and every other operation of the
@@ -195,10 +197,11 @@ the run's own, measured on the pair. Every result carries `precision`, a `Precis
 | `trades` | `{trade_id: StagePrecision}`: each trade's resolved pricing stage. |
 | `realized` | `{array: format}`, read from the stored arrays: `"shocks"`, `"states"`, `"market"` and `"values/<trade_id>"` (a market-risk run: `"shocks"` and the P&L per trade). |
 | `devices`, `backend`, `jax_version` | The devices holding the stored arrays (`"cpu:0 (cpu)"`), the JAX backend and version of the process that ran the job. |
-| `paths`, `paired_paths` | The run's paths (scenarios), and how many were re-run at float64. |
+| `paths`, `paired_paths` | The run's paths (scenarios), and how many were re-run at the reference format. |
+| `tail` | A market-risk run's repriced tail (`TailRepricing`), or None: `scenarios`, `largest_change`, `margin`, `covered`. |
 | `replicates`, `uncertainty_method` | Independent scrambled Sobol replicates and the uncertainty method. One scramble preserves the previous sampling design and reports unavailable standard errors. |
 | `interval` | Availability of nominal sampling intervals for every figure and entry: `status="unavailable"`, `reason="no_validated_tail_bound"`; confidence level and endpoints are `None`. Standard errors remain variance diagnostics. [Details](sampling-uncertainty.md). |
-| `figures` | With a paired sample: `"netting_set/EPE"`, `"trades/<trade_id>/ENE"`, `"netting_set/PFE_95"`, ... (market risk: `"portfolio/VaR_99"`, `"portfolio/ES_97.5"`). A mean (`MeanEstimate`): `value` (the reported, corrected figure), `uncorrected`, `correction`, `standard_error`, `uncorrected_standard_error`, `correction_standard_error`, `max_difference`. A quantile (`QuantileEstimate`): `value` (the run's own), `paired`, `paired_float64`, `difference`. Arrays per simulation date (t=0 excluded). |
+| `figures` | With a paired sample: `"netting_set/EPE"`, `"trades/<trade_id>/ENE"`, `"netting_set/PFE_95"`, ... (market risk: `"portfolio/VaR_99"`, `"portfolio/ES_97.5"`). A mean (`MeanEstimate`): `value` (the reported, corrected figure), `uncorrected`, `correction`, `standard_error`, `uncorrected_standard_error`, `correction_standard_error`, `max_difference`. A quantile (`QuantileEstimate`): `value` (the run's own), `paired`, `paired_reference`, `difference`. Arrays per simulation date (t=0 excluded). |
 
 ```python
 result = price_portfolio(PortfolioRequest(market, trades, RunConfig(

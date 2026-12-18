@@ -226,6 +226,27 @@ class PortfolioCampaign:
     def pnl(self, result) -> Optional[np.ndarray]:
         return None
 
+    def inputs(self, scenarios: CamConfig) -> Dict[str, np.ndarray]:
+        """What a run's paths are drawn from, as a snapshot keeps it for a matched comparison: the
+        seed, the paths and the simulation dates' serial numbers."""
+        return {"inputs/simulation": np.asarray([scenarios.seed, scenarios.samples,
+                                                 *(d.serialNumber() for d in scenarios.dates)], dtype=np.int64)}
+
+    def snapshot(self, result) -> Dict[str, np.ndarray]:
+        """Required observable outputs, with trade identities preserved: every trade's value today
+        and, from t=0, the netting set's and every trade's exposure profiles (`ExposureProfile`:
+        EPE, ENE, EE_B, EEE_B, EPE_B, EEPE_B and each PFE). The cube itself is not kept."""
+        out = {"netting_set/base_PV": np.asarray(result.base_npv, dtype=np.float64)}
+        scopes = [("netting_set", result.exposure)] + [(f"trades/{t.trade_id}", p)
+                                                      for t, p in zip(self.trades, result.trade_exposures)]
+        for trade, value in zip(self.trades, result.base_npv_per_trade):
+            out[f"trades/{trade.trade_id}/base_PV"] = np.asarray(value, dtype=np.float64)
+        for scope, profile in scopes:
+            for name in PROFILE_FIGURES:
+                out[f"{scope}/{name}"] = np.asarray(getattr(profile, name.lower()), dtype=np.float64)
+            out.update({f"{scope}/{k}": np.asarray(v, dtype=np.float64) for k, v in profile.pfe.items()})
+        return out
+
     def decisions(self, result) -> Dict[str, np.ndarray]:
         """Each option's exercise state `[paths, dates]` (`PortfolioResult.exercised`)."""
         return {trade: np.asarray(state, dtype=bool) for trade, state in result.exercised.items()}
@@ -284,6 +305,11 @@ class MarketRiskCampaign:
 
     def pnl(self, result) -> Optional[np.ndarray]:
         return np.asarray(result.portfolio_pnl, dtype=np.float64)
+
+    def inputs(self, scenarios) -> Dict[str, np.ndarray]:
+        """What a run's P&L is drawn from, as a snapshot keeps it for a matched comparison: the
+        shifts."""
+        return {"inputs/shifts": np.asarray(scenarios.shifts)}
 
     def snapshot(self, result) -> Dict[str, np.ndarray]:
         """Required observable outputs, with trade identities preserved.

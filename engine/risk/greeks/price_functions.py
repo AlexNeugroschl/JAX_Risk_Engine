@@ -641,7 +641,8 @@ def recalibrated_pnl(terms: OptionTerms, curves, _quotes, moves: Moves, arithmet
                     else dataclasses.replace(arithmetic, sample_ids=sample[None]))
         fixings = jnp.zeros((1,) + prepared.float_pay_times.shape, dtype=arithmetic.dtype)
         level, moved = option_values(prepared, terms.rows,
-                                     Deviations(discount_shift[None], index_shift[None], fixings), scenario)
+                                     Deviations(discount_shift[None], index_shift[None], fixings), scenario,
+                                     own_model=True)
         return level, moved[0]
 
     level, moved = jax.vmap(one)(moves.models, shifts[0], shifts[-1], ids)

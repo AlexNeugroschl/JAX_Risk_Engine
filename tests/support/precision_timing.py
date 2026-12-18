@@ -121,7 +121,7 @@ def _child(campaign: str, label: str, paths: int, seeds: Sequence[int], budget_d
            batch_size: Optional[int] = None) -> dict:
     """Run one case at one path count over `seeds` in this process and return its `CaseTiming`
     as JSON-ready data. `batch_size`: the scenarios a market-risk campaign revalues at once
-    (default: the campaign's)."""
+    (default: the campaign's; a portfolio campaign's blocks of paths follow its memory budget)."""
     os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "false"
     import jax
     import numpy as np
@@ -132,7 +132,8 @@ def _child(campaign: str, label: str, paths: int, seeds: Sequence[int], budget_d
     from tests.support.precision_campaigns import timing_campaign
 
     campaign = timing_campaign(campaign)
-    if batch_size is not None:
+    if batch_size is not None and campaign.kind == "market_risk":
+        # The scenarios revalued at once; a path cube's blocks follow its memory budget alone.
         campaign = dataclasses.replace(campaign, batch_size=batch_size)
     precision = Precision() if label in (FLOAT64, "float64:reference") else next(c.precision for c in campaign.cases if c.label == label)
     budget = lgm_grid.induction_memory_budget()
@@ -173,7 +174,7 @@ def _child(campaign: str, label: str, paths: int, seeds: Sequence[int], budget_d
                 destination = Path(snapshot_directory)
                 destination.mkdir(parents=True, exist_ok=True)
                 filename = f"seed-{seed}.npz"
-                np.savez_compressed(destination / filename, **observable, **{"inputs/shifts": scenarios.shifts})
+                np.savez_compressed(destination / filename, **observable, **campaign.inputs(scenarios))
                 snapshots[str(seed)] = filename
     finally:
         jax.monitoring.unregister_event_duration_listener(listen)

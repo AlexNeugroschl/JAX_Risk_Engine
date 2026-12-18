@@ -14,7 +14,10 @@ The precision of a run (docs/internal/planning/details/precision.md §3, §4; de
       rounding_seed  int                        the seed of the stochastic rounding
       offset         "block" | "none"           a scaled format's block layout: an offset beside
                                                 each block scale, or none (I-75)
-      paired_fraction  float in [0, 1]          the share of paths also run at float64 (A-13)
+      paired_fraction  float in [0, 1]          the share of paths also run at the reference format (A-13)
+      tail_fraction    float in [0, 1]          market risk: the share of the worst scenarios revalued
+                                                again at the reference format (A-28)
+      reference_format "float64" | "float32"    the format of the paired sample and the repriced tail
 
 Each stage also has `compute_rounding`: nearest (the default research baseline) or
 stochastic for single-grid compute below float32. Stochastic products round each per-path
@@ -47,10 +50,20 @@ rounding draws from `rounding_seed` and that name, so arrays round independently
 column rounds the same in a mixed run as alone, and a run reproduces.
 
 With `paired_fraction > 0`, that share of the paths (or market-risk scenarios), rounded up to
-whole blocks within each independent scramble (`engine.precision.estimate.paired_count`), is also run at float64 throughout, and
-the result's precision report gives each figure's distance from float64 on it: means are
-corrected by the two-level estimator, quantiles measured (decision A-13). At float64 everywhere
-it measures zero, and is allowed as a check of the pairing.
+whole blocks within each independent scramble (`engine.precision.estimate.paired_count`), is also
+run at `reference_format` throughout (`reference_precision`: float64 by default, or float32, the
+widest format a TPU runs and one a run with 64-bit mode off can hold), and the result's precision
+report gives each figure's distance from the reference on it: means are corrected by the
+two-level estimator, quantiles measured (decision A-13). At the reference format everywhere it
+measures zero, and is allowed as a check of the pairing.
+
+With `tail_fraction > 0`, a market-risk run revalues that share of its scenarios, rounded up to
+whole blocks, again at `reference_format`: the worst by the run's own portfolio P&L, which
+holds every scenario its VaR and ES read when the run's error is smaller than the margin
+between the tail and the scenarios left out, and the result says when it is not (decision A-28,
+`engine.risk.market.run`). Its VaR and ES are then the reference's, at the cost of revaluing the
+tail twice. A portfolio run (exposure) has no tail to reprice and refuses it
+(`engine.run.run_request`).
 
 Calibration, t=0 values, levels, Greeks, reductions and output are declared in
 `internal` (FP32 or FP64 for each role). `execution` requires a backend and
@@ -63,7 +76,8 @@ refuses (`engine.precision.arithmetic`: narrower than float32 or than `compute`,
 float32 under a compute format below float32), a rounding outside
 `ROUNDINGS`, a block layout outside `OFFSETS`, `stochastic` rounding or `offset="none"` when no
 stage stores in a scaled format (it would change nothing), and a `paired_fraction` outside
-[0, 1]. Every other combination may be run (D-9).
+[0, 1], a `tail_fraction` outside [0, 1], and a `reference_format` other than float32 or float64.
+Every other combination may be run (D-9).
 The 32/64 shape retired on 2026-10-01 (`PrecisionConfig`) is refused, not translated (A-12): `RETIRED_SHAPE` says what replaces it.
 """
 import math
@@ -81,6 +95,9 @@ from engine.precision.options import ProductOptions
 
 #: The adjustable stages, in pipeline order.
 STAGES = ("simulation", "market", "pricing")
+
+#: The formats a paired sample and a repriced tail may run at (`Precision.reference_format`).
+REFERENCE_FORMATS = ("float64", "float32")
 
 #: The overrides of the pricing stage and what they are keyed by, most general first
 #: (`Precision.precision_for` reads them in reverse).
@@ -198,6 +215,8 @@ class Precision:
     rounding_seed: int = 0
     offset: str = "block"
     paired_fraction: float = 0.0
+    tail_fraction: float = 0.0
+    reference_format: str = "float64"
     storage_scaling: str = "power_of_two"
     internal: InternalPrecision = None
     execution: ExecutionPolicy = field(default_factory=ExecutionPolicy)
@@ -247,13 +266,17 @@ class Precision:
                              "FP8), and no stage or override stores in one")
         if not isinstance(self.rounding_seed, int) or isinstance(self.rounding_seed, bool) or self.rounding_seed < 0:
             raise TypeError(f"Precision.rounding_seed must be a non-negative integer, got {self.rounding_seed!r}")
-        fraction = self.paired_fraction
-        if not isinstance(fraction, Real) or isinstance(fraction, bool) or not math.isfinite(fraction):
-            raise TypeError(f"Precision.paired_fraction must be a number in [0, 1], got {fraction!r}")
-        if not 0.0 <= fraction <= 1.0:
-            raise ValueError(f"Precision.paired_fraction={fraction!r}: the share of paths also run at float64 is in "
-                             f"[0, 1]")
-        object.__setattr__(self, "paired_fraction", float(fraction))
+        for name, share in (("paired_fraction", "the share of paths also run at the reference format"),
+                            ("tail_fraction", "the share of scenarios revalued again at the reference format")):
+            fraction = getattr(self, name)
+            if not isinstance(fraction, Real) or isinstance(fraction, bool) or not math.isfinite(fraction):
+                raise TypeError(f"Precision.{name} must be a number in [0, 1], got {fraction!r}")
+            if not 0.0 <= fraction <= 1.0:
+                raise ValueError(f"Precision.{name}={fraction!r}: {share} is in [0, 1]")
+            object.__setattr__(self, name, float(fraction))
+        if self.reference_format not in REFERENCE_FORMATS:
+            raise ValueError(f"Precision.reference_format={self.reference_format!r}: the paired sample and the "
+                             f"repriced tail run in one of {list(REFERENCE_FORMATS)}")
 
     def _stages(self) -> Iterator[StagePrecision]:
         """Every `StagePrecision` of the policy, overrides included."""
@@ -263,11 +286,23 @@ class Precision:
 
     @property
     def names_float64(self) -> bool:
-        """Whether any setting names float64: a stage or an override, an internal role, or the paired
-        sample, which is run at float64."""
+        """Whether any setting names float64: a stage or an override, an internal role, or the
+        reference format of a paired sample or a repriced tail."""
         return (any("float64" in (s.storage, s.compute, s.accumulate) for s in self._stages())
                 or any(getattr(self.internal, role.name) == "float64" for role in fields(self.internal))
-                or self.paired_fraction > 0.0)
+                or (self.checks_against_reference and self.reference_format == "float64"))
+
+    @property
+    def checks_against_reference(self) -> bool:
+        """Whether the run runs anything again at `reference_format`: a paired sample or a
+        repriced tail."""
+        return self.paired_fraction > 0.0 or self.tail_fraction > 0.0
+
+    @property
+    def reference_precision(self) -> "Precision":
+        """The precision a paired sample and a repriced tail run at: `reference_format`
+        throughout (every stage and internal role), on this run's execution policy."""
+        return Precision(profile=self.reference_format, execution=self.execution)
 
     @classmethod
     def throughout(cls, name: str, *, execution: ExecutionPolicy = ExecutionPolicy(),
@@ -310,8 +345,8 @@ class Precision:
                                for key, value in getattr(self, name).items()]])
         roles = tuple(item.name for item in fields(self.internal)) if internal_roles is None else internal_roles
         formats = [(f"internal.{name}", getattr(self.internal, name)) for name in roles]
-        if self.paired_fraction:
-            formats.append(("paired_reference", "float64"))
+        if self.checks_against_reference:
+            formats.append(("reference_format", self.reference_format))
         formats += [(f"{name}.{role}", getattr(stage, role)) for name, stage in selected
                     for role in ("storage", "compute", "accumulate")]
         device = self.execution.validate(formats, device=device)
@@ -333,10 +368,11 @@ class Precision:
         result.update(profile=self.profile, internal=asdict(self.internal), execution={**asdict(self.execution),
                       "backend": device.platform}, rounding=self.rounding, rounding_seed=self.rounding_seed,
                       offset=self.offset, paired_fraction=self.paired_fraction,
+                      tail_fraction=self.tail_fraction, reference_format=self.reference_format,
                       storage_scaling=self.storage_scaling,
                       host_preprocessing={"dtype": "float64", "backend": "cpu"},
-                      paired_reference={"dtype": "float64", "backend": device.platform,
-                                        "enabled": self.paired_fraction > 0})
+                      paired_reference={"dtype": self.reference_format, "backend": device.platform,
+                                        "enabled": self.checks_against_reference})
         result["algorithms"] = {
             "float32_float64_products": "HIGHEST",
             "float32_compute_float64_accumulate": "FP32 grid represented in FP64; FP64 dot at HIGHEST",

@@ -247,7 +247,8 @@ def named_errors(reference_path, candidate_path, rtol, atol):
     with np.load(reference_path, allow_pickle=False) as reference, np.load(candidate_path, allow_pickle=False) as candidate:
         if set(reference.files) != set(candidate.files):
             raise ValueError("snapshot output names differ")
-        if "inputs/shifts" not in reference.files or not np.array_equal(reference["inputs/shifts"], candidate["inputs/shifts"]):
+        inputs = [k for k in reference.files if k.startswith("inputs/")]
+        if not inputs or any(not np.array_equal(reference[k], candidate[k]) for k in inputs):
             raise ValueError("scenario inputs differ; matched-scenario comparison unavailable")
         rows = {}
         for key in reference.files:

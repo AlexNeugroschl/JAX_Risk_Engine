@@ -110,7 +110,7 @@ class PortfolioResult:
     # Every trade's `trade_id`, in request order: the key of each per-trade figure (I-10).
     trade_ids: List[str] = field(default_factory=list)
     # The precision as run, read from the run's arrays: the policy, the realized formats, the
-    # devices, and with a paired float64 sample each figure's estimate (I-12).
+    # devices, and with a paired sample each figure's estimate (I-12).
     precision: Optional[PrecisionReport] = None
     # Each option's exercise decisions, by trade id: `[Scenarios, TimeSteps]` bool, whether the
     # holder has exercised on the path on or before the date (ORE's `OptionWrapper`,

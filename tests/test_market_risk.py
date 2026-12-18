@@ -11,7 +11,7 @@ import pytest
 
 from engine.market_data.market import ZeroCurveConfig
 from engine.market_simulation.sobol import generate_sobol_normals
-from engine.precision import Arithmetic, Precision, StagePrecision
+from engine.precision import Arithmetic, Precision, ProductOptions, StagePrecision
 from engine.pricing.config import PricingConfig
 from engine.pricing.cube import STACK_BLOCK, PortfolioValuation, value_today
 from engine.risk.greeks.price_functions import trade_price_function
@@ -627,4 +627,80 @@ class TestReportingCurrency:
                                    precision=Precision(paired_fraction=0.5))
         for key in ("portfolio/VaR_99", "portfolio/ES_97.5"):
             figure = result.precision.figures[key]
-            np.testing.assert_allclose(np.asarray(figure.paired), np.asarray(figure.paired_float64), rtol=1e-14)
+            np.testing.assert_allclose(np.asarray(figure.paired), np.asarray(figure.paired_reference), rtol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# The repriced tail (precision.tail_fraction, decision A-28)
+# ---------------------------------------------------------------------------
+#: FP8 products in one pass: VaR and ES a few tenths of a percent from float64's.
+FP8 = Precision.research(pricing=StagePrecision("float32", "float8_e4m3fn", "float32",
+                                                product=ProductOptions.single("float8_e4m3fn")))
+TAIL_TRADES = (m.swap(), m.european(), m.bermudan())
+FIGURES = ("VaR_99", "ES_99", "VaR_97.5", "ES_97.5")
+
+
+def _tail_request(precision, num=256):
+    return MarketRiskRequest(list(TAIL_TRADES), m.market(), _scenarios(num=num), m.PRICING, precision=precision)
+
+
+@pytest.fixture(scope="module")
+def tail_runs():
+    """The same scenarios at float64, in FP8, and in FP8 with its worst eighth repriced."""
+    return tuple(run_market_risk(_tail_request(p)) for p in (Precision(), FP8, dataclasses.replace(FP8, tail_fraction=0.125)))
+
+
+class TestRepricedTail:
+    def test_its_var_and_es_are_the_references(self, tail_runs):
+        exact, low, repriced = tail_runs
+        assert max(abs(low.risk[k] / exact.risk[k] - 1) for k in FIGURES) > 1e-5
+        for key in FIGURES:
+            assert repriced.risk[key] == pytest.approx(exact.risk[key], rel=1e-12)
+        assert repriced.precision.tail.scenarios == 32 and repriced.precision.tail.covered
+        assert repriced.precision.tail.largest_change > 0
+        assert not any("tail_fraction" in w for w in repriced.warnings)
+
+    def test_the_worst_scenarios_are_the_references_and_the_others_the_runs(self, tail_runs):
+        exact, low, repriced = tail_runs
+        chosen = np.sort(np.argsort(np.asarray(low.portfolio_pnl), kind="stable")[:32])
+        others = np.setdiff1d(np.arange(256), chosen)
+        scale = float(np.max(np.abs(np.asarray(exact.pnl))))
+        np.testing.assert_allclose(np.asarray(repriced.pnl)[chosen], np.asarray(exact.pnl)[chosen], rtol=0,
+                                   atol=1e-12 * scale)
+        np.testing.assert_array_equal(np.asarray(repriced.pnl)[others], np.asarray(low.pnl)[others])
+        np.testing.assert_allclose(np.asarray(repriced.portfolio_pnl), np.asarray(repriced.pnl).sum(axis=1),
+                                   rtol=0, atol=1e-12 * scale)
+
+    def test_its_var_and_es_carry_no_evidence_warning_of_the_runs_format(self, tail_runs):
+        _, low, repriced = tail_runs
+        assert any("VaR" in w and "evidence" in w for w in low.warnings)
+        assert not any("VaR" in w and "evidence" in w for w in repriced.warnings)
+
+    def test_a_float32_reference_reprices_as_a_float32_run(self):
+        """`reference_format="float32"`, the widest a TPU runs: the repriced scenarios are a
+        float32 run's (to float32's rounding: their batch has another shape)."""
+        float32 = run_market_risk(_tail_request(Precision(profile="float32"), num=128))
+        repriced = run_market_risk(_tail_request(dataclasses.replace(FP8, tail_fraction=0.25,
+                                                                     reference_format="float32"), num=128))
+        for key in FIGURES:
+            assert repriced.risk[key] == pytest.approx(float32.risk[key], rel=1e-5)
+
+    def test_a_tail_short_of_the_figures_is_refused_before_any_work(self):
+        """4,096 scenarios: ES at 97.5% reads 103 observations; a hundredth rounds up to 64."""
+        with pytest.raises(ValueError, match=r"tail_fraction=0.01 reprices 64 of 4096 scenarios, fewer than the 103"):
+            market_risk_run.validate_tail(dataclasses.replace(FP8, tail_fraction=0.01), 4096, (0.99, 0.975))
+        market_risk_run.validate_tail(dataclasses.replace(FP8, tail_fraction=0.03), 4096, (0.99, 0.975))
+
+    def test_a_run_error_larger_than_the_margin_is_flagged(self, tail_runs):
+        """The check: a scenario left out could have entered the tail only with an error larger
+        than the repricing's largest change. P&L scrambled by noise as large as its spread
+        repriced exactly moves by more than the margin left."""
+        exact = tail_runs[0]
+        request = _tail_request(dataclasses.replace(Precision(), tail_fraction=0.125))
+        execution = market_risk_run.validate_request(request, execution=True)
+        noise = jax.random.normal(jax.random.key(4), exact.pnl.shape, dtype=jnp.float64) * jnp.std(exact.portfolio_pnl)
+        noisy = exact.pnl + noise
+        _, _, tail = market_risk_run._repriced_tail(request, [1.0] * len(TAIL_TRADES), noisy, noisy.sum(axis=1), 32,
+                                                    execution)
+        assert not tail.covered and tail.largest_change > tail.margin
+        assert "raise tail_fraction" in market_risk_run._uncovered_tail_warning(tail, 256)

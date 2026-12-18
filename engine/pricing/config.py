@@ -73,8 +73,7 @@ class LgmSwaptionEngineConfig:
     swap_index: the conventions the calibration helpers are built on.
     solver: the root solver of the bootstrap's buckets and of each helper's y*
         (`engine.solvers.roots`, decision A-21): `"Newton"` (the default) or `"Bisection"`
-        (the reference, the engine's numbers before Newton bit for bit). Both reach
-        ORE's root, more exactly than ORE's own solvers.
+        (the reference). Both reach ORE's root, more exactly than ORE's own solvers.
     """
     reversion: float = 0.0
     volatility: float = 0.01

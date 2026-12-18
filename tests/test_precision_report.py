@@ -93,6 +93,25 @@ class TestPolicy:
         with pytest.raises(error, match="Precision.paired_fraction"):
             Precision(paired_fraction=value)
 
+    @pytest.mark.parametrize("value, error", [(-0.1, ValueError), (1.5, ValueError), (float("nan"), TypeError),
+                                              (True, TypeError)])
+    def test_a_tail_share_outside_the_unit_interval_is_refused_naming_the_field(self, value, error):
+        with pytest.raises(error, match="Precision.tail_fraction"):
+            Precision(tail_fraction=value)
+
+    def test_the_reference_format_is_float64_or_float32_and_names_float64_only_when_used(self):
+        """A paired sample or a repriced tail runs at `reference_format` (decisions A-13, A-28):
+        float32 lets a run with no float64 anywhere keep 64-bit mode off (and run on a TPU)."""
+        f32 = Precision(profile="float32")
+        assert Precision().reference_format == "float64"
+        assert not dataclasses.replace(f32, reference_format="float64").names_float64
+        assert dataclasses.replace(f32, paired_fraction=0.5).names_float64
+        assert dataclasses.replace(f32, tail_fraction=0.5).names_float64
+        assert not dataclasses.replace(f32, paired_fraction=0.5, tail_fraction=0.5, reference_format="float32").names_float64
+        assert dataclasses.replace(f32, reference_format="float32").reference_precision == Precision(profile="float32")
+        with pytest.raises(ValueError, match="Precision.reference_format='bfloat16'"):
+            Precision(reference_format="bfloat16")
+
     def test_float64_throughout_may_be_paired_as_a_check(self):
         """D-9: never refused; it measures zero (see the pipeline tests)."""
         assert Precision(paired_fraction=0.5).paired_fraction == 0.5
@@ -103,6 +122,8 @@ class TestPolicy:
                            rounding="stochastic", rounding_seed=4, paired_fraction=0.02)
         assert PrecisionSchema.from_dataclass(policy).to_dataclass() == policy
         assert PrecisionSchema.model_validate({"paired_fraction": 0.25}).to_dataclass() == Precision(paired_fraction=0.25)
+        both = Precision(paired_fraction=0.25, tail_fraction=0.1, reference_format="float32")
+        assert PrecisionSchema.from_dataclass(both).to_dataclass() == both
         for bad in (-0.5, 1.01):
             with pytest.raises(ValueError, match="paired_fraction"):
                 PrecisionSchema.model_validate({"paired_fraction": bad})
@@ -186,7 +207,7 @@ def test_a_quantile_is_measured_on_the_paired_paths_not_corrected():
     assert isinstance(got, QuantileEstimate) and (got.paths, got.paired_paths) == (200, 64)
     _same(got.value, statistic(jnp.asarray(low)))
     _same(got.paired, statistic(jnp.asarray(low[:64])))
-    _same(got.paired_float64, statistic(jnp.asarray(exact[:64])))
+    _same(got.paired_reference, statistic(jnp.asarray(exact[:64])))
     np.testing.assert_allclose(got.difference, 0.05, rtol=1e-12)
 
 
@@ -256,7 +277,7 @@ def _all_figures_exactly_zero(report, same=_same):
             same(figure.max_difference, 0.0, err_msg=key)
             same(figure.value, figure.uncorrected, err_msg=key)
         else:
-            same(figure.paired, figure.paired_float64, err_msg=key)
+            same(figure.paired, figure.paired_reference, err_msg=key)
             same(figure.difference, 0.0, err_msg=key)
 
 
@@ -303,7 +324,7 @@ class TestPortfolioPairedSample:
                 np.testing.assert_allclose(getattr(profile, name), getattr(reference, name), rtol=0,
                                            atol=1e-12 * scale, err_msg=f"{key} {name}")
             _same(figures[f"{key}/PFE_95"].value, profile.pfe["PFE_95"][1:])
-            _same(figures[f"{key}/PFE_95"].paired_float64, reference.pfe["PFE_95"][1:])
+            _same(figures[f"{key}/PFE_95"].paired_reference, reference.pfe["PFE_95"][1:])
         assert float(jnp.max(jnp.abs(figures["netting_set/EPE"].correction))) > 1e-4 * scale
 
     @pytest.mark.parametrize("seed", [1, 2, 3])
@@ -329,6 +350,21 @@ class TestPortfolioPairedSample:
         with count_compiles() as counter:
             _price(policy, TRADES)
         assert sum(counter.values()) == 0, counter
+
+    def test_a_float32_reference_pairs_a_run_with_no_float64_anywhere(self):
+        """`reference_format="float32"`: the paired paths are a float32 run's, so an FP8 cube is
+        corrected toward float32 with 64-bit mode off, as on a TPU (`run_formats`)."""
+        from engine.precision import run_formats
+        f32 = Precision(profile="float32")
+        policy = dataclasses.replace(f32, pricing=StagePrecision("float8_e4m3fn", "float32", "float32"),
+                                     paired_fraction=1.0, reference_format="float32")
+        with run_formats(policy):
+            assert not jax.config.x64_enabled
+            exact, got = _price(f32, CHEAP), _price(policy, CHEAP)
+        scale = float(jnp.max(jnp.abs(exact.exposure.epe)))
+        assert got.exposure.epe.dtype == jnp.float32
+        np.testing.assert_allclose(got.exposure.epe, exact.exposure.epe, rtol=0, atol=1e-5 * scale)
+        assert float(jnp.max(jnp.abs(got.precision.figures["netting_set/EPE"].correction))) > 1e-4 * scale
 
     def test_a_paired_float32_run_never_mixes_dtypes(self):
         """Under strict promotion: the float32 run, the float64 paired run and the estimates."""
@@ -420,7 +456,7 @@ class TestMarketRisk:
         got = self._run(policy)
         for key, figure in got.precision.figures.items():
             name = key.split("/")[1]
-            assert float(figure.value) == got.risk[name] and float(figure.paired_float64) == exact.risk[name], key
+            assert float(figure.value) == got.risk[name] and float(figure.paired_reference) == exact.risk[name], key
         assert any(float(f.difference) != 0.0 for f in got.precision.figures.values())
 
     def test_a_repeated_paired_run_compiles_nothing(self):

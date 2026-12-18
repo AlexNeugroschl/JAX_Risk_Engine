@@ -49,6 +49,16 @@ path and step from the curves, and the memory is `[S, columns, nodes]` (the cach
 few columns as are ever cached at once, `_cache_slots`), against `[S, nodes, nodes]` per step
 when the rollback interpolated each path's columns (I-83).
 
+**When nothing shares the operator** (2026-12-17): the level alone (today's price, the AD
+Greeks' price function) and a lone path on a model of its own (an option recalibrated under
+each market-risk scenario: per scenario one model and one path, `option_values(own_model=True)`)
+roll back as ORE does, by
+interpolating each column at the quadrature's points (`_interpolated_rollback`, the operator's
+numbers to rounding). Building the operator costs more than such a rollback: the American
+workload's 128 scenarios ran 35 s with it and 6.8 s without, on a CPU. A lone path's rollback is
+then no product, and runs in its arithmetic's accumulate format; its cashflows' product keeps
+the compute format.
+
 **The difference form.** The induction runs on the level curves (no path axis, in their own
 format: float64 on the paths) and, given each path's `Deviations` from them, on each path's
 deviation, everything linear (the rollback, the bookkeeping) applying to the deviations alone in
@@ -77,6 +87,7 @@ docs/instruments/american-bermudan-swaptions.md for the derivation.
 """
 import dataclasses
 import math
+from functools import partial
 from dataclasses import dataclass, fields
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -410,6 +421,49 @@ def _rollback_operator(dx_from: jax.Array, x_to: jax.Array, std: jax.Array, quad
     return operator.at[rows, below + 1].add(weights * above_share)
 
 
+#: Quadrature nodes `_interpolated_rollback` takes per step of its scan: XLA fuses them into one
+#: loop body. On a CPU (128 scenarios of an American, each its own model, 2026-12-17) 8 ran 6.8 s
+#: in float64 where 1 ran 11.5 s, 4 ran 10.8 s and 16 ran 7.0 s.
+ROLLBACK_NODES_PER_STEP = 8
+
+
+def _interpolated_rollback(columns: Sequence[jax.Array], dx_from: jax.Array, x_to: jax.Array, std: jax.Array,
+                           quad_y: jax.Array, quad_w: jax.Array) -> List[jax.Array]:
+    """Each of `columns` (`[..., n_from]`, values on the grid `x_from = dx_from * (k - mx)`) rolled
+    back onto `x_to` as `LgmConvolutionSolver2::rollback` does it: at every point of `x_to` the
+    quadrature `sum_i w_i f(x_to + y_i std)`, f linearly interpolated on `x_from` and flat outside
+    it, so the numbers of `_rollback_operator(...) @ f` to rounding, without building the
+    operator.
+
+    The operator pays for itself when many columns share it: every path of one model
+    (`_induction`). A lone path and the level share it with nothing, and building it costs more
+    than the rollback (an American's 128 scenarios, each recalibrated, on a CPU: 35 s with the
+    operator, 6.8 s interpolated, 2026-12-17). Positions are computed once, in `x_to`'s dtype,
+    for every column; each column is interpolated in its own. A scan over the quadrature nodes,
+    `ROLLBACK_NODES_PER_STEP` at a time, holds no `[n_to, n_quad]` array."""
+    n_from = quad_y.shape[0]
+    mx = (n_from - 1) // 2
+    middle = jnp.arange(n_from) == mx
+    weights = jnp.where(std > 0.0, quad_w, middle.astype(quad_w.dtype))
+    spacing = jnp.where(dx_from > 0.0, dx_from, 1.0)
+
+    def node(sums, node_and_weight):
+        y, weight = node_and_weight
+        position = jnp.clip((x_to + y * std) / spacing + mx, 0.0, n_from - 1.0)
+        floor = jnp.clip(jnp.floor(position), 0.0, n_from - 2.0)
+        above_share, below = position - floor, floor.astype(jnp.int32)
+        rolled = []
+        for column, total in zip(columns, sums):
+            low = column[..., below]
+            share = above_share.astype(column.dtype)
+            rolled.append(total + weight.astype(column.dtype) * (low + (column[..., below + 1] - low) * share))
+        return tuple(rolled), None
+
+    zeros = tuple(jnp.zeros(c.shape[:-1] + x_to.shape, dtype=c.dtype) for c in columns)
+    sums, _ = lax.scan(node, zeros, (quad_y, weights), unroll=ROLLBACK_NODES_PER_STEP)
+    return list(sums)
+
+
 def _close_enough(x: float, y: float) -> bool:
     """QuantLib's `close_enough(x, y)` (ql/math/comparison.hpp, n = 42) --
     the comparison every time test in ORE's backward loop uses."""
@@ -703,16 +757,16 @@ def working_bytes_per_path(swap: _PreparedBermudan, itemsize: int) -> int:
 
 
 def working_bytes_per_model(swap: _PreparedBermudan, itemsize: int) -> int:
-    """About how many bytes one induction's level holds, its values `itemsize` bytes each: the
-    row's `[nodes, nodes]` rollback operator, its cashflows' functions on the grid and
-    `_WORKING_COPIES` arrays of its columns. What each scenario of a batch adds when it has a
-    model of its own, an option recalibrated under each market-risk scenario
-    (`engine.risk.greeks.scenario_pnl.scenario_batch_size`), on top of its path's
+    """About how many bytes one induction's level holds, its values `itemsize` bytes each: its
+    cashflows' functions on the grid and `_WORKING_COPIES` arrays of its columns (a model of
+    its own builds no rollback operator: `_interpolated_rollback`). What each scenario of a
+    batch adds when it has a model of its own, an option recalibrated under each market-risk
+    scenario (`engine.risk.greeks.scenario_pnl.scenario_batch_size`), on top of its path's
     `working_bytes_per_path`."""
     rows = induction_rows(swap)
     nodes = 2 * grid_half_width(swap.std_devs, swap.n_per_std) + 1
     _, columns, basis = rows.targets.shape
-    return itemsize * nodes * (nodes + basis + _WORKING_COPIES * columns)
+    return itemsize * nodes * (basis + _WORKING_COPIES * columns)
 
 
 def path_blocks(paths: int, bytes_per_path: int, devices: int = 1) -> int:
@@ -758,28 +812,36 @@ def grid_value(swap: _PreparedBermudan, rows: Optional[_Induction] = None) -> ja
 
 def option_values(swap: _PreparedBermudan, rows: Optional[_Induction] = None,
                   deviations: Optional[Deviations] = None,
-                  arithmetic: Optional[Arithmetic] = None) -> Tuple[jax.Array, Optional[jax.Array]]:
+                  arithmetic: Optional[Arithmetic] = None, *,
+                  own_model: bool = False) -> Tuple[jax.Array, Optional[jax.Array]]:
     """`(level, deviation)`: the option's t=0 value on the prepared trade's curves (the level,
     `grid_value`) and, given each path's `Deviations` from them (the discount and index curves'
     node values `[S, K]`, each floating coupon's known rate `[S, Ncf]`), each path's deviation
     from it `[S]` (None without them), whose products run in `arithmetic` (the deviations' own
     format, float64 or float32, by default) and whose value is in its accumulate format; a
     path's value is `engine.precision.add_level(level, deviation)` (see the module docstring).
-    `rows` as `grid_value`'s."""
+    `rows` as `grid_value`'s. `own_model`: the deviations are one path on a model of its own (an
+    option recalibrated under a market-risk scenario), which shares the rollback with nothing,
+    so it interpolates (`_interpolated_rollback`); paths of one model, however they are split
+    into blocks, share its operator."""
     rows = induction_rows(swap) if rows is None else rows
     if deviations is not None:
         arithmetic = arithmetic or Arithmetic.of(deviations.discount.dtype)
-    return _induction(swap, rows, deviations, arithmetic)
+        if own_model and deviations.discount.shape[0] != 1:
+            raise ValueError(f"a model of its own values one path; got {deviations.discount.shape[0]}")
+    return _induction(swap, rows, deviations, arithmetic, own_model)
 
 
-@jax.jit
+@partial(jax.jit, static_argnames="own_model")
 def _induction(swap: _PreparedBermudan, rows: _Induction, deviations: Optional[Deviations],
-               arithmetic: Optional[Arithmetic]):
+               arithmetic: Optional[Arithmetic], own_model: bool = False):
     """ORE's backward loop on the level and, given `deviations`, on each path's deviation
     (`option_values`). Per row, latest first, as `calculate()` orders it:
 
       1. roll the columns (the option, the underlying, the cache columns) back from the previous
-         row's grid by the row's operator (`_rollback_operator`), one product;
+         row's grid by the row's operator (`_rollback_operator`), one product, when paths share
+         it, else (the level alone, or `own_model`) by interpolation (`_interpolated_rollback`;
+         module docstring);
       2. add the cashflows' values to the row's targets (`_Induction`), one product of their
          coefficients with their functions on the grid;
       3. at an option time, `option = max(option, underlying + provisional)`, on the paths in
@@ -819,10 +881,15 @@ def _induction(swap: _PreparedBermudan, rows: _Induction, deviations: Optional[D
         std = _safe_sqrt(_lgm_zeta(sigma, t_prev) - zeta_t).astype(dtype)
 
         def rolled(columns):
-            operator = _rollback_operator(dx_prev, x, std, quad_y, quad_w).T                     # [from, to]
             level_columns, path_columns = columns
-            if path_columns is not None:
-                path_columns = row_arithmetic.matmul(path_columns, operator, shared="right", stream=0)
+            if path_columns is None or own_model:
+                # Nothing shares the operator: interpolate, as ORE does (no product, so a lone
+                # path's rollback runs in its accumulate format).
+                rolled_columns = _interpolated_rollback(
+                    [c for c in columns if c is not None], dx_prev, x, std, quad_y, quad_w)
+                return rolled_columns[0], (None if path_columns is None else rolled_columns[1])
+            operator = _rollback_operator(dx_prev, x, std, quad_y, quad_w).T                     # [from, to]
+            path_columns = row_arithmetic.matmul(path_columns, operator, shared="right", stream=0)
             return matmul(level_columns, operator), path_columns
 
         values, paths = lax.cond(roll, rolled, lambda columns: columns, (values, paths))

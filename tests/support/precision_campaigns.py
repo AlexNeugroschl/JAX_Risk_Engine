@@ -242,11 +242,16 @@ def comparison(single=False) -> MarketRiskCampaign:
         trades=base.trades[:1] if single else base.trades, cases=comparison_cases())
 
 
+def _american_book():
+    """The `AMERICAN_BOOK` request as the engine reads it."""
+    return RunRequestSchema.model_validate_json(gzip.decompress(AMERICAN_BOOK.read_bytes()))
+
+
 def american_swaptions() -> MarketRiskCampaign:
     """100 American swaptions of a generated USD book (`AMERICAN_BOOK`), each recalibrated in every
     scenario on ORE's default grid, under 10-day Monte Carlo moves with the covariance of the book's
     own 500-day history."""
-    request = RunRequestSchema.model_validate_json(gzip.decompress(AMERICAN_BOOK.read_bytes()))
+    request = _american_book()
     scenarios = request.config.market_risk.scenarios
     request = request.check()
     factors = request.config.market_risk.scenarios.factors
@@ -267,6 +272,32 @@ def american_swaptions() -> MarketRiskCampaign:
         pricing=dataclasses.replace(pricing, american=dataclasses.replace(
             pricing.american, bootstrap_tolerance=AMERICAN_TOLERANCE)),
         cases=comparison_cases(), paths=(2048, 16384), seeds=(1, 2, 3))
+
+
+def american_exposure() -> PortfolioCampaign:
+    """The `american_swaptions` book's exposure, as ORE's exposure simulation computes it: one LGM
+    calibrated to the market's swaptions on the dataset generator's basket, simulated to the
+    book's last maturity on the generator's dates, each option on the model calibrated when it
+    is built (ORE never recalibrates on a path, A-24), so every path of a date shares one rollback
+    operator per step and the induction is matrix products (`engine.pricing.lgm_grid`)."""
+    from dataset.request import CALIBRATION_EXPIRIES, CALIBRATION_TERMS, REVERSION, simulation_dates
+
+    market_risk = american_swaptions()
+    trades = market_risk.trades
+    dates = simulation_dates(market_risk.market.asof.ISO(), [{"maturity_date": t.maturity_date.ISO()} for t in trades])
+    swap_index = market_risk.pricing.american.swap_index
+    model = LgmConfig(REVERSION, calibration_expiries=CALIBRATION_EXPIRIES, calibration_terms=CALIBRATION_TERMS,
+                      swap_index=swap_index)
+    return PortfolioCampaign(
+        name="american_exposure",
+        description="Device comparison: the exposure of the `american_swaptions` book, 100 American swaptions in USD, "
+                    "under one calibrated LGM simulated to the book's last maturity, each option on its model "
+                    "calibrated once on ORE's default grid; the products of pricing in one format, everything else "
+                    "float32.",
+        market_name=market_risk.market_name, market=market_risk.market, trades=trades,
+        simulation=CamConfig(dates=tuple(ORE.DateParser.parseISO(d) for d in dates), base_currency="USD",
+                             ir={"USD": model}, samples=1024, seed=1),
+        pricing=market_risk.pricing, cases=comparison_cases(), paths=(2048, 16384), seeds=(1, 2, 3))
 
 
 def rounding_cases(stages, formats, roundings=("nearest", "stochastic")):
@@ -319,7 +350,7 @@ CAMPAIGNS = {"linear": linear, "options": options, "market_risk": market_risk, "
 # Campaigns of record above must have published acceptance measurements. These bounded
 # workloads reuse their inputs but supply comparison evidence, not acceptance qualification.
 COMPARISON_CAMPAIGNS = {"comparison_single": lambda: comparison(True), "comparison_portfolio": comparison,
-                        "american_swaptions": american_swaptions}
+                        "american_swaptions": american_swaptions, "american_exposure": american_exposure}
 
 
 def timing_campaign(name):
